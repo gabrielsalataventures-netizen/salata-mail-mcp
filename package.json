@@ -1,0 +1,26 @@
+{
+  "name": "salata-mail-mcp",
+  "version": "3.0.0",
+  "description": "Salata Ventures mail connector: read and send (remote MCP on Cloudflare Workers)",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "license": "ISC",
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261214.1",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.173.1"
+  },
+  "dependencies": {
+    "@cloudflare/workers-oauth-provider": "^1.4.2",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "postal-mime": "^4.2.1",
+    "zod": "^4.6.7"
+  },
+  "private": true,
+  "type": "module"
+}
