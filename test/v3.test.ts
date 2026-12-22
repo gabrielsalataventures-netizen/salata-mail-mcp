@@ -83,7 +83,7 @@ describe("saving a copy in Sent", () => {
   });
 
   it("only ever appends, and only to the Sent folder", async () => {
-    const writes = imap.log.filter((l) => !/^(CAPABILITY|LOGIN|LIST|EXAMINE|UID SEARCH|UID FETCH|LOGOUT)\b/.test(l));
+    const writes = imap.log.filter((l) => !/^(CAPABILITY|LOGIN|LIST|EXAMINE|FETCH|UID SEARCH|UID FETCH|LOGOUT)\b/.test(l));
     expect(writes.length).toBeGreaterThan(0);
     for (const w of writes) expect(w).toMatch(/^APPEND "Sent Messages" \(\\Seen\) /);
     expect(imap.log.join("\n")).not.toMatch(/\b(STORE|EXPUNGE|MOVE|COPY|SELECT|DELETE|CREATE|RENAME)\b/);

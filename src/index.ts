@@ -10,9 +10,12 @@ import type { SmtpStream } from "./smtp";
 import type { MailConfig } from "./mail";
 import { type LegacyEnv, type ResolvedAccount, loadAccounts } from "./accounts";
 import { type MailAccount, buildServer } from "./server";
+import { resolveMailCache, type CacheStore } from "./cache";
 
 export interface Env {
   OAUTH_KV: KVNamespace;
+  /** Optional dedicated cache for folder indexes and parsed messages. Falls back to OAUTH_KV. */
+  MAIL_CACHE?: KVNamespace;
   /** Secrets (set with `wrangler secret put`). */
   ICLOUD_USERNAME: string;
   ICLOUD_APP_PASSWORD: string;
@@ -82,7 +85,7 @@ function sendConfig(a: ResolvedAccount, helo?: string): MailConfig["send"] {
   };
 }
 
-function mailConfig(a: ResolvedAccount, helo?: string): MailConfig {
+function mailConfig(a: ResolvedAccount, helo: string | undefined, cache: MailConfig["cache"]): MailConfig {
   // Plain (unencrypted) connections are only for local testing against a server on this machine.
   // Deployed Workers can't reach localhost at all.
   const local = isLocal(a.imapHost);
@@ -90,6 +93,8 @@ function mailConfig(a: ResolvedAccount, helo?: string): MailConfig {
     username: a.username,
     password: a.password,
     domain: a.domain,
+    accountId: a.id,
+    cache,
     connector: async (): Promise<ByteStream> => {
       const socket = tcp(a.imapHost, a.imapPort, local ? "off" : "on");
       await socket.opened;
@@ -102,8 +107,12 @@ function mailConfig(a: ResolvedAccount, helo?: string): MailConfig {
 function accountSet(env: Env): { accounts: MailAccount[]; problems: string[] } {
   const { accounts, problems } = loadAccounts(env as unknown as LegacyEnv & Record<string, unknown>);
   const helo = env.SMTP_HELO?.trim() || undefined;
+  const cache = resolveMailCache({
+    MAIL_CACHE: env.MAIL_CACHE as CacheStore | undefined,
+    OAUTH_KV: env.OAUTH_KV as CacheStore | undefined,
+  });
   return {
-    accounts: accounts.map((a) => ({ id: a.id, label: a.label, email: a.email, cfg: mailConfig(a, helo) })),
+    accounts: accounts.map((a) => ({ id: a.id, label: a.label, email: a.email, cfg: mailConfig(a, helo, cache) })),
     problems,
   };
 }

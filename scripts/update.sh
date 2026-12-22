@@ -43,4 +43,6 @@ npx wrangler deploy
 
 echo
 echo "Done. Your connector address hasn't changed, and your secrets are the same as before."
-echo "New: sent mail gets a copy in Sent Messages, and you can add more accounts with: bash scripts/add-account.sh"
+echo "OAuth sign-in storage is unchanged. Version 4 caches recent folder headers in that same"
+echo "storage under mail-cache:v4: keys (or in MAIL_CACHE if you added that optional binding)."
+echo "No new secrets are required. You can add more accounts with: bash scripts/add-account.sh"

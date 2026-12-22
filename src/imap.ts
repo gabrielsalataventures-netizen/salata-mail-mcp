@@ -1,8 +1,9 @@
 /**
  * A small, read-only IMAP client.
  *
- * It only ever sends: LOGIN, CAPABILITY, LIST, EXAMINE (read-only select),
- * UID SEARCH, UID FETCH with BODY.PEEK (never marks mail as read), and LOGOUT.
+ * It only ever sends: LOGIN, CAPABILITY (skipped when the greeting already
+ * listed capabilities), LIST, EXAMINE (read-only select), FETCH / UID FETCH
+ * with BODY.PEEK (never marks mail as read), UID SEARCH, and LOGOUT.
  * There is deliberately no code path that sends STORE, COPY, MOVE, EXPUNGE,
  * DELETE, CREATE, RENAME or SELECT (read-write).
  *
@@ -35,11 +36,15 @@ const ALLOWED_COMMANDS = new Set([
   "LOGIN",
   "LIST",
   "EXAMINE",
+  "FETCH",
   "UID SEARCH",
   "UID FETCH",
   "LOGOUT",
   "NOOP",
 ]);
+
+const HEADER_FETCH =
+  "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO)])";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8");
@@ -141,6 +146,7 @@ export class ImapClient {
     if (greeting.tag !== "*" || !/^(OK|PREAUTH)\b/i.test(greeting.text)) {
       throw new ImapError("Unexpected greeting from the mail server", "protocol");
     }
+    parseCapabilityList(greeting.text, this.capabilities);
   }
 
   private withTimeout<T>(p: Promise<T>, what: string): Promise<T> {
@@ -257,10 +263,10 @@ export class ImapClient {
   }
 
   async login(user: string, password: string) {
-    const caps = await this.command("CAPABILITY");
-    for (const r of caps) {
-      const m = /^CAPABILITY (.*)$/i.exec(r.text);
-      if (m) m[1].split(/\s+/).forEach((c) => this.capabilities.add(c.toUpperCase()));
+    // iCloud (and the greeting of most servers) already lists CAPABILITY, so skip the extra round-trip.
+    if (![...this.capabilities].some((c) => c.startsWith("IMAP4"))) {
+      const caps = await this.command("CAPABILITY");
+      for (const r of caps) parseCapabilityList(r.text, this.capabilities);
     }
     await this.command("LOGIN", [{ str: user }, { str: password }], { secret: true });
   }
@@ -278,15 +284,21 @@ export class ImapClient {
     return out;
   }
 
-  /** Open a folder read-only. Returns the message count. */
-  async examine(folder: string): Promise<number> {
+  /** Open a folder read-only. Returns EXISTS, UIDVALIDITY and UIDNEXT. */
+  async examine(folder: string): Promise<MailboxStatus> {
     const res = await this.command("EXAMINE", [{ str: encodeMailboxName(folder) }]);
-    let exists = 0;
+    const status: MailboxStatus = { exists: 0, recent: 0, uidvalidity: 0, uidnext: 0 };
     for (const r of res) {
-      const m = /^(\d+) EXISTS/i.exec(r.text);
-      if (m) exists = Number(m[1]);
+      const exists = /^(\d+) EXISTS/i.exec(r.text);
+      if (exists) status.exists = Number(exists[1]);
+      const recent = /^(\d+) RECENT/i.exec(r.text);
+      if (recent) status.recent = Number(recent[1]);
+      const validity = /\[UIDVALIDITY (\d+)\]/i.exec(r.text);
+      if (validity) status.uidvalidity = Number(validity[1]);
+      const next = /\[UIDNEXT (\d+)\]/i.exec(r.text);
+      if (next) status.uidnext = Number(next[1]);
     }
-    return exists;
+    return status;
   }
 
   /** UID SEARCH with prepared criteria. Returns UIDs ascending. */
@@ -307,14 +319,31 @@ export class ImapClient {
     return uids.sort((a, b) => a - b);
   }
 
+  private collectFetch(res: ImapResponse[]): FetchedMessage[] {
+    return res.map(parseFetch).filter((m): m is FetchedMessage => m !== null);
+  }
+
   /** Fetch headers for a set of UIDs (does not mark as read). */
   async fetchHeaders(uids: number[]): Promise<FetchedMessage[]> {
     if (!uids.length) return [];
-    const res = await this.command("UID FETCH", [
-      uids.join(","),
-      "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO)])",
-    ]);
-    return res.map(parseFetch).filter((m): m is FetchedMessage => m !== null);
+    const res = await this.command("UID FETCH", [uids.join(","), HEADER_FETCH]);
+    return this.collectFetch(res);
+  }
+
+  /** Fetch headers for a sequence-number window, e.g. the newest N messages. */
+  async fetchHeadersBySeq(from: number, to: number | "*"): Promise<FetchedMessage[]> {
+    if (from < 1) return [];
+    const set = to === "*" ? `${from}:*` : `${from}:${to}`;
+    const res = await this.command("FETCH", [set, HEADER_FETCH]);
+    return this.collectFetch(res);
+  }
+
+  /** Fetch headers for a UID range, used for cache delta updates (`lastUid+1:*`). */
+  async fetchHeadersByUidRange(from: number, to: number | "*" = "*"): Promise<FetchedMessage[]> {
+    if (from < 1) return [];
+    const set = to === "*" ? `${from}:*` : `${from}:${to}`;
+    const res = await this.command("UID FETCH", [set, HEADER_FETCH]);
+    return this.collectFetch(res);
   }
 
   /** Fetch a whole raw message, capped at maxBytes (does not mark as read). */
@@ -342,8 +371,11 @@ export class ImapClient {
   }
 
   async logout() {
+    // Send LOGOUT and close without waiting for BYE: the TCP close is enough, and
+    // waiting on a slow server only adds latency after the useful work is done.
     try {
-      await this.withTimeout(this.command("LOGOUT"), "signing out");
+      const tag = `A${++this.tagCounter}`;
+      await this.writer?.write(encoder.encode(`${tag} LOGOUT\r\n`));
     } catch {
       /* ignore */
     }
@@ -451,4 +483,21 @@ export function encodeMailboxName(name: string): string {
 export function imapDate(d: Date): string {
   const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
   return `${d.getUTCDate()}-${months[d.getUTCMonth()]}-${d.getUTCFullYear()}`;
+}
+
+export interface MailboxStatus {
+  exists: number;
+  recent: number;
+  uidvalidity: number;
+  uidnext: number;
+}
+
+function parseCapabilityList(text: string, into: Set<string>) {
+  const tagged = /\[CAPABILITY ([^\]]+)\]/i.exec(text);
+  const plain = /^CAPABILITY (.*)$/i.exec(text);
+  const list = tagged?.[1] ?? plain?.[1];
+  if (!list) return;
+  list.split(/\s+/).forEach((c) => {
+    if (c) into.add(c.toUpperCase());
+  });
 }

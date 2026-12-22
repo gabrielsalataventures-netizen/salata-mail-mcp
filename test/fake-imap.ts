@@ -16,6 +16,23 @@ export interface FakeMailbox {
   user: string;
   pass: string;
   folders: Record<string, FakeMessage[]>;
+  /** Per-folder UIDVALIDITY. Default 1. */
+  uidvalidity?: Record<string, number>;
+}
+
+export interface FakeImapStats {
+  connections: number;
+  commands: number;
+  logins: number;
+  searches: number;
+  /** Messages the server walked during UID SEARCH (full-mailbox scans). */
+  searchScanned: number;
+  fetches: number;
+  /** Messages returned by FETCH / UID FETCH. */
+  fetchReturned: number;
+  examines: number;
+  /** Modelled IMAP cost in milliseconds (no real sleeping). */
+  simulatedMs: number;
 }
 
 const crlf = (s: string) => s.replace(/\r?\n/g, "\r\n");
@@ -78,6 +95,29 @@ function header(raw: string, name: string): string {
   return re.exec(head)?.[1].trim() ?? "";
 }
 
+const MONTHS: Record<string, number> = {
+  jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5,
+  jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11,
+};
+
+function parseImapDay(value: string): number | null {
+  const m = /^(\d{1,2})-([A-Za-z]{3})-(\d{4})$/.exec(value.trim());
+  if (!m) return null;
+  const month = MONTHS[m[2].toLowerCase()];
+  if (month === undefined) return null;
+  return Date.UTC(Number(m[3]), month, Number(m[1]));
+}
+
+function messageDay(m: FakeMessage): number {
+  const internal = /^(\d{1,2})-([A-Za-z]{3})-(\d{4})/.exec(m.date);
+  if (internal) {
+    const month = MONTHS[internal[2].toLowerCase()];
+    if (month !== undefined) return Date.UTC(Number(internal[3]), month, Number(internal[1]));
+  }
+  const parsed = Date.parse(header(m.raw, "Date"));
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
 function matches(m: FakeMessage, toks: Tok[]): { ok: boolean; rest: Tok[] } {
   const [first, ...rest] = toks;
   const key = first.v.toUpperCase();
@@ -99,8 +139,15 @@ function matches(m: FakeMessage, toks: Tok[]): { ok: boolean; rest: Tok[] } {
     case "TEXT":
       return take((a) => lower(m.raw).includes(lower(a)));
     case "SINCE":
+      return take((a) => {
+        const day = parseImapDay(a);
+        return day === null ? true : messageDay(m) >= day;
+      });
     case "BEFORE":
-      return take(() => true);
+      return take((a) => {
+        const day = parseImapDay(a);
+        return day === null ? true : messageDay(m) < day;
+      });
     case "OR": {
       const a = matches(m, rest);
       const b = matches(m, a.rest);
@@ -111,10 +158,82 @@ function matches(m: FakeMessage, toks: Tok[]): { ok: boolean; rest: Tok[] } {
   }
 }
 
-export function startFakeImap(box: FakeMailbox, port = 0): Promise<{ port: number; log: string[]; close: () => void }> {
+/** Expand an IMAP sequence/UID set such as `1,2,5:8` or `40:*`. */
+export function expandMessageSet(spec: string, ids: number[]): number[] {
+  if (!ids.length) return [];
+  const maxId = ids[ids.length - 1];
+  const wanted = new Set<number>();
+  for (const part of spec.split(",")) {
+    const token = part.trim();
+    if (!token) continue;
+    if (token === "*") {
+      wanted.add(maxId);
+      continue;
+    }
+    const range = /^(\d+|\*):(\d+|\*)$/.exec(token);
+    if (range) {
+      const a = range[1] === "*" ? maxId : Number(range[1]);
+      const b = range[2] === "*" ? maxId : Number(range[2]);
+      const lo = Math.min(a, b);
+      const hi = Math.max(a, b);
+      for (const id of ids) if (id >= lo && id <= hi) wanted.add(id);
+    } else {
+      const n = Number(token);
+      if (Number.isFinite(n)) wanted.add(n);
+    }
+  }
+  return ids.filter((id) => wanted.has(id));
+}
+
+function nextUid(folder: FakeMessage[]): number {
+  return Math.max(0, ...folder.map((m) => m.uid)) + 1;
+}
+
+const COST = {
+  connect: 45,
+  capability: 6,
+  login: 28,
+  list: 8,
+  examine: 10,
+  // iCloud UID SEARCH OR OR across a large mailbox is the v3 bottleneck.
+  searchPerMessage: 2.2,
+  fetchPerMessage: 0.35,
+  logout: 4,
+};
+
+export function startFakeImap(
+  box: FakeMailbox,
+  port = 0,
+): Promise<{ port: number; log: string[]; stats: FakeImapStats; resetStats: () => void; close: () => void }> {
   const log: string[] = [];
+  const stats: FakeImapStats = {
+    connections: 0,
+    commands: 0,
+    logins: 0,
+    searches: 0,
+    searchScanned: 0,
+    fetches: 0,
+    fetchReturned: 0,
+    examines: 0,
+    simulatedMs: 0,
+  };
+  const resetStats = () => {
+    stats.connections = 0;
+    stats.commands = 0;
+    stats.logins = 0;
+    stats.searches = 0;
+    stats.searchScanned = 0;
+    stats.fetches = 0;
+    stats.fetchReturned = 0;
+    stats.examines = 0;
+    stats.simulatedMs = 0;
+    log.length = 0;
+  };
   const server = net.createServer((sock) => {
+    stats.connections++;
+    stats.simulatedMs += COST.connect;
     let selected: FakeMessage[] | null = null;
+    let selectedName = "";
     let buf = Buffer.alloc(0);
     let pending = ""; // line being assembled across literals
     let literalNeed = 0;
@@ -132,26 +251,41 @@ export function startFakeImap(box: FakeMailbox, port = 0): Promise<{ port: numbe
         args = args.slice(1);
       }
       log.push(cmd === "LOGIN" ? "LOGIN ***" : `${cmd} ${rest.slice(rest.indexOf(" ") + 1)}`);
+      stats.commands++;
       const okDone = (t = "done") => send(`${tag} OK ${t}\r\n`);
       switch (cmd) {
         case "CAPABILITY":
+          stats.simulatedMs += COST.capability;
           send("* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\n");
           return okDone();
         case "LOGIN":
+          stats.logins++;
+          stats.simulatedMs += COST.login;
           if (args[0].v === box.user && args[1].v === box.pass) return okDone("LOGIN completed");
           return send(`${tag} NO [AUTHENTICATIONFAILED] Authentication failed\r\n`);
         case "LIST":
+          stats.simulatedMs += COST.list;
           for (const f of Object.keys(box.folders)) send(`* LIST (\\HasNoChildren) "/" "${f}"\r\n`);
           return okDone();
         case "EXAMINE": {
+          stats.examines++;
+          stats.simulatedMs += COST.examine;
           const f = box.folders[args[0].v];
           if (!f) return send(`${tag} NO no such folder\r\n`);
           selected = f;
+          selectedName = args[0].v;
+          const uidvalidity = box.uidvalidity?.[selectedName] ?? 1;
           send(`* ${f.length} EXISTS\r\n`);
+          send(`* 0 RECENT\r\n`);
+          send(`* OK [UIDVALIDITY ${uidvalidity}] UIDs valid\r\n`);
+          send(`* OK [UIDNEXT ${nextUid(f)}] Predicted next UID\r\n`);
           return send(`${tag} OK [READ-ONLY] EXAMINE completed\r\n`);
         }
         case "UID SEARCH": {
           if (!selected) return send(`${tag} BAD no folder\r\n`);
+          stats.searches++;
+          stats.searchScanned += selected.length;
+          stats.simulatedMs += COST.searchPerMessage * selected.length;
           let crit = args;
           if (crit[0]?.v.toUpperCase() === "CHARSET") crit = crit.slice(2);
           const hits = selected.filter((m) => {
@@ -167,14 +301,21 @@ export function startFakeImap(box: FakeMailbox, port = 0): Promise<{ port: numbe
           send(`* SEARCH${hits.map((h) => " " + h.uid).join("")}\r\n`);
           return okDone();
         }
+        case "FETCH":
         case "UID FETCH": {
           if (!selected) return send(`${tag} BAD no folder\r\n`);
-          const set = args[0].v.split(",").map(Number);
+          const uidMode = cmd === "UID FETCH";
+          const ids = uidMode ? selected.map((m) => m.uid) : selected.map((_, i) => i + 1);
+          const wanted = new Set(expandMessageSet(args[0].v, ids));
           const items = rest.slice(rest.indexOf("("));
+          let returned = 0;
           selected.forEach((m, idx) => {
-            if (!set.includes(m.uid)) return;
+            const id = uidMode ? m.uid : idx + 1;
+            if (!wanted.has(id)) return;
+            returned++;
             let body = "";
             const hf = /HEADER\.FIELDS \(([^)]*)\)/i.exec(items);
+            const flagsOnly = !hf && !/BODY\.PEEK/i.test(items) && /FLAGS/i.test(items);
             if (hf) {
               const names = hf[1].split(/\s+/);
               const head = m.raw.split("\r\n\r\n")[0];
@@ -182,18 +323,27 @@ export function startFakeImap(box: FakeMailbox, port = 0): Promise<{ port: numbe
                 .split("\r\n")
                 .filter((l) => names.some((n) => l.toUpperCase().startsWith(n + ":")))
                 .join("\r\n") + "\r\n";
-            } else {
+            } else if (!flagsOnly) {
               const part = /<0\.(\d+)>/.exec(items);
               body = part ? m.raw.slice(0, Number(part[1])) : m.raw;
             }
             const size = Buffer.byteLength(body);
-            const label = hf ? `BODY[HEADER.FIELDS (${hf[1]})]` : "BODY[]<0>";
-            sock.write(
-              `* ${idx + 1} FETCH (UID ${m.uid} FLAGS (${m.flags.join(" ")}) INTERNALDATE "${m.date}" RFC822.SIZE ${Buffer.byteLength(m.raw)} ${label} {${size}}\r\n`,
-            );
-            sock.write(body);
-            sock.write(")\r\n");
+            const label = hf ? `BODY[HEADER.FIELDS (${hf[1]})]` : flagsOnly ? "" : "BODY[]<0>";
+            if (flagsOnly) {
+              sock.write(
+                `* ${idx + 1} FETCH (UID ${m.uid} FLAGS (${m.flags.join(" ")}) INTERNALDATE "${m.date}" RFC822.SIZE ${Buffer.byteLength(m.raw)})\r\n`,
+              );
+            } else {
+              sock.write(
+                `* ${idx + 1} FETCH (UID ${m.uid} FLAGS (${m.flags.join(" ")}) INTERNALDATE "${m.date}" RFC822.SIZE ${Buffer.byteLength(m.raw)} ${label} {${size}}\r\n`,
+              );
+              sock.write(body);
+              sock.write(")\r\n");
+            }
           });
+          stats.fetches++;
+          stats.fetchReturned += returned;
+          stats.simulatedMs += COST.fetchPerMessage * Math.max(returned, 1);
           return okDone();
         }
         case "APPEND": {
@@ -206,6 +356,7 @@ export function startFakeImap(box: FakeMailbox, port = 0): Promise<{ port: numbe
           return okDone(`[APPENDUID 1 ${uid}] APPEND completed`);
         }
         case "LOGOUT":
+          stats.simulatedMs += COST.logout;
           send("* BYE logging out\r\n");
           okDone();
           return sock.end();
@@ -241,12 +392,12 @@ export function startFakeImap(box: FakeMailbox, port = 0): Promise<{ port: numbe
       }
     });
     sock.on("error", () => {});
-    send("* OK fake IMAP ready\r\n");
+    send("* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN] fake IMAP ready\r\n");
   });
   return new Promise((resolve) =>
     server.listen(port, "127.0.0.1", () => {
       const addr = server.address() as net.AddressInfo;
-      resolve({ port: addr.port, log, close: () => server.close() });
+      resolve({ port: addr.port, log, stats, resetStats, close: () => server.close() });
     }),
   );
 }
@@ -324,5 +475,49 @@ export function sampleMailbox(): FakeMailbox {
         ),
       ],
     },
+  };
+}
+
+/** A 2,000-message mailbox used by the v4 speed benchmark. */
+export function largeMailbox(count = 2000): FakeMailbox {
+  const inbox: FakeMessage[] = [];
+  const junk: FakeMessage[] = [];
+  for (let i = 1; i <= count; i++) {
+    const business = i % 3 !== 0;
+    const seen = i % 4 === 0;
+    inbox.push(
+      msg(
+        i,
+        {
+          From: business ? `Client ${i} <client${i}@example.com>` : `Personal ${i} <friend${i}@icloud.com>`,
+          To: business ? "gabriel@salataventures.com" : "personal.person@icloud.com",
+          Subject: business ? `Business note ${i}` : `Personal note ${i}`,
+          Date: "Mon, 14 Dec 2026 09:00:00 -0700",
+          "Message-ID": `<m${i}@example.com>`,
+        },
+        business ? `Business body ${i}` : `Personal body ${i} must stay hidden.`,
+        seen ? ["\\Seen"] : [],
+      ),
+    );
+  }
+  for (let i = 1; i <= 40; i++) {
+    junk.push(
+      msg(
+        10000 + i,
+        {
+          From: `Spam ${i} <spam${i}@example.net>`,
+          To: "gabriel@salataventures.com",
+          Subject: `Junk note ${i}`,
+          Date: "Tue, 15 Dec 2026 08:00:00 -0700",
+        },
+        `Junk body ${i}`,
+      ),
+    );
+  }
+  return {
+    user: "tester",
+    pass: "app-pass-1234",
+    folders: { INBOX: inbox, Junk: junk, "Sent Messages": [] },
+    uidvalidity: { INBOX: 42, Junk: 7, "Sent Messages": 3 },
   };
 }

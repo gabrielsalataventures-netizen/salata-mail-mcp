@@ -1,8 +1,10 @@
 # Salata Mail connector
 
-Version 3 can use several mail accounts at once: your salataventures.com iCloud
-mailbox plus Gmail, iCloud, Yahoo, AOL, Fastmail or any other IMAP account.
-See "More accounts" below.
+Version 4 keeps every version 3 tool, sign-in and safety rule, and makes
+checking, searching and reading mail much faster on iCloud (`imap.mail.me.com`)
+and other IMAP providers. Version 3 can use several mail accounts at once: your
+salataventures.com iCloud mailbox plus Gmail, iCloud, Yahoo, AOL, Fastmail or
+any other IMAP account. See "More accounts" below.
 
 Lets Claude (including Claude Duet on your phone) and Grok search, read and send
 salataventures.com mail through your iCloud mailbox. It runs on your own
@@ -12,8 +14,9 @@ encrypted).
 
 ## What it can and can't do
 
-- **Can:** list folders, search mail (by words, sender, recipient, subject, dates,
-  unread), and read one message with its attachment names.
+- **Can:** list folders, check INBOX and Junk in one step (`check_inbox`), search
+  mail (by words, sender, recipient, subject, dates, unread), and read one
+  message with its attachment names.
 - **Can send:** plain-text mail and threaded replies from gabriel@salataventures.com
   (the `send_mail` tool). It sends the moment it's called and can't be recalled, so
   the tool tells the AI to send only what you've approved, and marks itself so apps
@@ -69,7 +72,10 @@ Node.js (nodejs.org, LTS version).
 Unzip the new version anywhere, open Terminal in that folder and run
 `bash scripts/update.sh`. It installs packages, finds the sign-in storage your
 connector already uses, and puts the new version online at the same address. Your
-secrets stay as they are, and Claude and Grok stay connected.
+secrets stay as they are, and Claude and Grok stay connected. Version 4 does not
+need a new KV namespace: it reuses `OAUTH_KV` with keys prefixed `mail-cache:v4:`.
+An optional `MAIL_CACHE` binding can be added in `wrangler.jsonc` if you want the
+cache in its own namespace.
 
 Sending signs in to iCloud with your iCloud address (your `ICLOUD_USERNAME` with
 @icloud.com added) and the same app-specific password. If sending says iCloud
@@ -147,9 +153,64 @@ To see why a message landed in Junk, ask your AI to read it with delivery header
 - Headers are checked for line breaks and addresses are validated, so an email
   can't be tricked into adding hidden recipients.
 
+## Version 4 speed
+
+Version 3 signed in to IMAP from scratch on every tool call, and `search_mail`
+ran a full-mailbox `UID SEARCH OR OR TO/CC/FROM` even to list the newest 15
+messages. Checking INBOX, checking Junk and reading one message meant three cold
+TLS logins and two scans of thousands of messages.
+
+Version 4 changes that in four ways:
+
+1. **Tail-window listing.** Recent mail is read from the end of the folder
+   (`EXISTS` / `UIDNEXT` from read-only `EXAMINE`, then `FETCH` of the newest
+   50–100 messages, expanding only if domain filtering drops too many). Deep
+   filters (`text`, `from`, `to`, `subject`, `before`) still use server-side
+   `UID SEARCH`, combined with `SINCE` when given. Domain filtering (`inDomain`)
+   and the summary fields are unchanged.
+2. **Short-lived cache.** Folder header indexes are keyed by account, folder and
+   `UIDVALIDITY`, with a `UIDNEXT` watermark. A warm call is either a cache hit
+   or a tiny delta `UID FETCH (lastUid+1):*`. Parsed `read_message` results are
+   cached by account, folder, `UIDVALIDITY` and `UID` (those ids stay stable
+   until the folder is rebuilt). Pass `fresh: true` to skip the cache. Secrets
+   and passwords are never written to cache. If no cache binding works, the
+   Worker still runs.
+3. **One session for INBOX and Junk.** `check_inbox` (and `search_mail` with
+   `folders`) opens one TLS login and examines each folder on that session.
+4. **Fewer IMAP round-trips.** The greeting's `CAPABILITY` is reused, only the
+   headers the tools need are fetched, folders stay `EXAMINE` read-only, and
+   bodies are still read with `BODY.PEEK`. Logout is sent and the socket is
+   closed without waiting on a slow `BYE`.
+
+Existing tools (`list_accounts`, `list_folders`, `search_mail`, `read_message`,
+`send_mail`), OAuth, the `/mcp` endpoint, secrets, domain filtering and
+`send_mail` confirmation rules are unchanged.
+
+### Benchmark (2,000-message stand-in mailbox)
+
+`npm test` runs a 2,000-message mailbox through the version 3 pattern (full
+`UID SEARCH` of INBOX, full search of Junk, then one read: three cold logins)
+and the version 4 pattern (`check_inbox` tail windows, then a cached read).
+Simulated IMAP cost uses the stand-in server's timings, including a slower
+per-message `UID SEARCH` to model iCloud scanning a large folder.
+
+| | v3 | v4 cold | v4 warm cache |
+| --- | ---: | ---: | ---: |
+| IMAP logins | 3 | 2 | 0 |
+| IMAP commands | 14 | 11 | 0 |
+| Messages walked by `UID SEARCH` | 2,040 | 0 | 0 |
+| Messages fetched | 61 | 91 | 0 |
+| Simulated latency | 4,770 ms | 224 ms | 0 ms |
+| Repeat `read_message` | (full login) | | 0 ms |
+
+That is a **22.4×** cut in scanned messages and a **21.3×** cut in simulated
+latency on the first v4 check, and a **14×** cut in round-trips once the cache
+is warm. Repeated reads stay under 50 ms.
+
 ## For developers
 
 - `npm test` runs the tests against a stand-in mailbox (no real mail involved).
+- `npm run typecheck` checks the Worker sources.
 - `npm run dev` runs locally. For a fully local run, start the stand-in mailbox with
   `node --experimental-strip-types scripts/fake-imap-server.ts 14300`, put test
   values in `.dev.vars` (`IMAP_HOST=127.0.0.1`, `IMAP_PORT=14300`,
@@ -161,5 +222,6 @@ To see why a message landed in Junk, ask your AI to read it with delivery header
   end of the e2e command.
 - Code: `src/imap.ts` (read-only IMAP client), `src/smtp.ts` (SMTP client with
   STARTTLS), `src/compose.ts` (builds the email), `src/mail.ts` (search, read,
-  send, domain filter), `src/server.ts` (MCP tools), `src/index.ts` (OAuth sign-in
-  and the `/mcp` endpoint).
+  send, domain filter, tail-window listing), `src/cache.ts` (optional KV cache),
+  `src/server.ts` (MCP tools), `src/index.ts` (OAuth sign-in and the `/mcp`
+  endpoint).
