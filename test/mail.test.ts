@@ -75,8 +75,8 @@ describe("safety", () => {
   it("only ever sends read-only commands and never marks mail as read", async () => {
     await listFolders(cfg);
     for (const entry of server.log) {
-      expect(entry).toMatch(/^(CAPABILITY|LOGIN|LIST|EXAMINE|UID SEARCH|UID FETCH|LOGOUT)\b/);
-      if (entry.startsWith("UID FETCH")) {
+      expect(entry).toMatch(/^(CAPABILITY|LOGIN|LIST|EXAMINE|FETCH|UID SEARCH|UID FETCH|LOGOUT)\b/);
+      if (entry.startsWith("UID FETCH") || entry.startsWith("FETCH ")) {
         expect(entry).toContain("BODY.PEEK[");
       }
     }

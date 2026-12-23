@@ -1,8 +1,9 @@
 /**
  * A small, read-only IMAP client.
  *
- * It only ever sends: LOGIN, CAPABILITY, LIST, EXAMINE (read-only select),
- * UID SEARCH, UID FETCH with BODY.PEEK (never marks mail as read), and LOGOUT.
+ * It only ever sends: LOGIN, CAPABILITY (skipped when the greeting already
+ * listed capabilities), LIST, EXAMINE (read-only select), FETCH / UID FETCH
+ * with BODY.PEEK (never marks mail as read), UID SEARCH, and LOGOUT.
  * There is deliberately no code path that sends STORE, COPY, MOVE, EXPUNGE,
  * DELETE, CREATE, RENAME or SELECT (read-write).
  *
@@ -35,11 +36,15 @@ const ALLOWED_COMMANDS = new Set([
   "LOGIN",
   "LIST",
   "EXAMINE",
+  "FETCH",
   "UID SEARCH",
   "UID FETCH",
   "LOGOUT",
   "NOOP",
 ]);
+
+const HEADER_FETCH =
+  "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO)])";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8");
@@ -53,7 +58,10 @@ export class ImapError extends Error {
 
 /** Buffered reader over a byte stream that yields CRLF-terminated lines and fixed-size chunks. */
 class ByteReader {
-  private buf = new Uint8Array(0);
+  // Unread bytes are buf[start..end). The buffer doubles as it grows, so large messages aren't recopied per chunk.
+  private buf = new Uint8Array(16 * 1024);
+  private start = 0;
+  private end = 0;
   private reader: ReadableStreamDefaultReader<Uint8Array>;
   private done = false;
 
@@ -61,42 +69,45 @@ class ByteReader {
     this.reader = stream.getReader();
   }
 
-  private async fill(): Promise<boolean> {
-    if (this.done) return false;
-    const { value, done } = await this.reader.read();
-    if (done) {
+  private async fill(): Promise<void> {
+    const { value, done } = this.done ? { value: undefined, done: true } : await this.reader.read();
+    if (done || !value) {
       this.done = true;
-      return false;
+      throw new ImapError("Mail server closed the connection", "network");
     }
-    if (value && value.length) {
-      const next = new Uint8Array(this.buf.length + value.length);
-      next.set(this.buf);
-      next.set(value, this.buf.length);
-      this.buf = next;
+    const unread = this.end - this.start;
+    if (this.end + value.length > this.buf.length) {
+      const needed = unread + value.length;
+      const target = needed > this.buf.length ? new Uint8Array(Math.max(needed, this.buf.length * 2)) : this.buf;
+      target.set(this.buf.subarray(this.start, this.end));
+      this.buf = target;
+      this.start = 0;
+      this.end = unread;
     }
-    return true;
+    this.buf.set(value, this.end);
+    this.end += value.length;
   }
 
   async readLine(): Promise<string> {
+    let scanned = 0;
     for (;;) {
-      for (let i = 0; i + 1 < this.buf.length; i++) {
+      for (let i = this.start + scanned; i + 1 < this.end; i++) {
         if (this.buf[i] === 13 && this.buf[i + 1] === 10) {
-          const line = this.buf.subarray(0, i);
-          this.buf = this.buf.slice(i + 2);
           // IMAP lines are mostly ASCII; latin1 keeps every byte as one char.
-          return latin1.decode(line);
+          const line = latin1.decode(this.buf.subarray(this.start, i));
+          this.start = i + 2;
+          return line;
         }
       }
-      if (!(await this.fill())) throw new ImapError("Mail server closed the connection", "network");
+      scanned = Math.max(0, this.end - this.start - 1);
+      await this.fill();
     }
   }
 
   async readBytes(n: number): Promise<Uint8Array> {
-    while (this.buf.length < n) {
-      if (!(await this.fill())) throw new ImapError("Mail server closed the connection", "network");
-    }
-    const out = this.buf.slice(0, n);
-    this.buf = this.buf.slice(n);
+    while (this.end - this.start < n) await this.fill();
+    const out = this.buf.slice(this.start, this.start + n);
+    this.start += n;
     return out;
   }
 
@@ -141,6 +152,7 @@ export class ImapClient {
     if (greeting.tag !== "*" || !/^(OK|PREAUTH)\b/i.test(greeting.text)) {
       throw new ImapError("Unexpected greeting from the mail server", "protocol");
     }
+    parseCapabilityList(greeting.text, this.capabilities);
   }
 
   private withTimeout<T>(p: Promise<T>, what: string): Promise<T> {
@@ -232,17 +244,31 @@ export class ImapClient {
         await this.writer.write(seg.literal);
       }
     }
+    return this.finish(tag, name, untagged, opts.secret);
+  }
+
+  /** Collect untagged responses until the tagged completion. */
+  private async finish(tag: string, name: string, untagged: ImapResponse[] = [], secret?: boolean): Promise<ImapResponse[]> {
     for (;;) {
       const r = await this.withTimeout(this.readResponse(), "waiting for the mail server");
       if (r.tag === tag) {
         if (/^OK\b/i.test(r.text)) return untagged;
-        throw this.failure(name, r, opts.secret);
+        throw this.failure(name, r, secret);
       }
       if (r.tag === "*" && /^BYE\b/i.test(r.text) && name !== "LOGOUT") {
         throw new ImapError("Mail server ended the session", "network");
       }
       untagged.push(r);
     }
+  }
+
+  /** Send several read commands at once, so together they cost one round-trip. Plain-text arguments only. */
+  async pipeline(commands: { name: "FETCH" | "UID FETCH" | "UID SEARCH"; args: string[] }[]): Promise<ImapResponse[][]> {
+    const sent = commands.map((c) => ({ ...c, tag: `A${++this.tagCounter}` }));
+    await this.writer.write(encoder.encode(sent.map((c) => `${c.tag} ${c.name} ${c.args.join(" ")}\r\n`).join("")));
+    const out: ImapResponse[][] = [];
+    for (const c of sent) out.push(await this.finish(c.tag, c.name));
+    return out;
   }
 
   private failure(name: string, r: ImapResponse, secret?: boolean): ImapError {
@@ -257,10 +283,10 @@ export class ImapClient {
   }
 
   async login(user: string, password: string) {
-    const caps = await this.command("CAPABILITY");
-    for (const r of caps) {
-      const m = /^CAPABILITY (.*)$/i.exec(r.text);
-      if (m) m[1].split(/\s+/).forEach((c) => this.capabilities.add(c.toUpperCase()));
+    // Many servers list their capabilities in the greeting, which saves a round-trip.
+    if (![...this.capabilities].some((c) => c.startsWith("IMAP4"))) {
+      const caps = await this.command("CAPABILITY");
+      for (const r of caps) parseCapabilityList(r.text, this.capabilities);
     }
     await this.command("LOGIN", [{ str: user }, { str: password }], { secret: true });
   }
@@ -278,43 +304,54 @@ export class ImapClient {
     return out;
   }
 
-  /** Open a folder read-only. Returns the message count. */
-  async examine(folder: string): Promise<number> {
+  /** Open a folder read-only. Returns EXISTS, UIDVALIDITY and UIDNEXT. */
+  async examine(folder: string): Promise<MailboxStatus> {
     const res = await this.command("EXAMINE", [{ str: encodeMailboxName(folder) }]);
-    let exists = 0;
+    const status: MailboxStatus = { exists: 0, uidvalidity: 0, uidnext: 0 };
     for (const r of res) {
-      const m = /^(\d+) EXISTS/i.exec(r.text);
-      if (m) exists = Number(m[1]);
+      const exists = /^(\d+) EXISTS/i.exec(r.text);
+      if (exists) status.exists = Number(exists[1]);
+      const validity = /\[UIDVALIDITY (\d+)\]/i.exec(r.text);
+      if (validity) status.uidvalidity = Number(validity[1]);
+      const next = /\[UIDNEXT (\d+)\]/i.exec(r.text);
+      if (next) status.uidnext = Number(next[1]);
     }
-    return exists;
+    return status;
   }
 
   /** UID SEARCH with prepared criteria. Returns UIDs ascending. */
   async search(criteria: Arg[]): Promise<number[]> {
     const nonAscii = criteria.some((c) => typeof c !== "string" && "str" in c && /[^\x20-\x7e]/.test(c.str));
     const args: Arg[] = nonAscii ? ["CHARSET", "UTF-8", ...criteria] : criteria;
-    const res = await this.command("UID SEARCH", args);
-    const uids: number[] = [];
-    for (const r of res) {
-      const m = /^SEARCH(?: (.*))?$/i.exec(r.text);
-      if (m && m[1]) {
-        for (const n of m[1].trim().split(/\s+/)) {
-          const v = Number(n);
-          if (Number.isFinite(v)) uids.push(v);
-        }
-      }
-    }
-    return uids.sort((a, b) => a - b);
+    return parseSearch(await this.command("UID SEARCH", args));
   }
 
   /** Fetch headers for a set of UIDs (does not mark as read). */
   async fetchHeaders(uids: number[]): Promise<FetchedMessage[]> {
     if (!uids.length) return [];
-    const res = await this.command("UID FETCH", [
-      uids.join(","),
-      "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO)])",
+    return parseFetches(await this.command("UID FETCH", [uids.join(","), HEADER_FETCH]));
+  }
+
+  /** Fetch headers for a range of sequence numbers; optionally also list unread UIDs in the same round-trip. */
+  async fetchWindow(from: number, to: number, withUnseen: boolean): Promise<{ messages: FetchedMessage[]; unseen?: number[] }> {
+    const [fetched, unseen] = await this.pipeline([
+      { name: "FETCH", args: [`${from}:${to}`, HEADER_FETCH] },
+      ...(withUnseen ? [{ name: "UID SEARCH" as const, args: ["UNSEEN"] }] : []),
     ]);
-    return res.map(parseFetch).filter((m): m is FetchedMessage => m !== null);
+    return { messages: parseFetches(fetched), unseen: unseen && parseSearch(unseen) };
+  }
+
+  /** In one round-trip: current flags of known messages, headers from `newFrom` up, and unread UIDs. */
+  async refresh(known: number[], newFrom: number | null, withUnseen: boolean) {
+    const commands: Parameters<ImapClient["pipeline"]>[0] = [];
+    if (known.length) commands.push({ name: "UID FETCH", args: [known.join(","), "(UID FLAGS)"] });
+    if (newFrom !== null) commands.push({ name: "UID FETCH", args: [`${newFrom}:*`, HEADER_FETCH] });
+    if (withUnseen) commands.push({ name: "UID SEARCH", args: ["UNSEEN"] });
+    const results = commands.length ? await this.pipeline(commands) : [];
+    const flags = known.length ? parseFetches(results.shift()!) : [];
+    // "n:*" always includes the last message, even when its UID is below n.
+    const added = newFrom !== null ? parseFetches(results.shift()!).filter((m) => m.uid >= newFrom) : [];
+    return { flags, added, unseen: withUnseen ? parseSearch(results.shift()!) : undefined };
   }
 
   /** Fetch a whole raw message, capped at maxBytes (does not mark as read). */
@@ -330,6 +367,14 @@ export class ImapClient {
     return null;
   }
 
+  /** Fetch several raw messages in one command, each capped at maxBytes (does not mark as read). */
+  async fetchRawMany(uids: number[], maxBytes: number): Promise<FetchedMessage[]> {
+    if (!uids.length) return [];
+    return parseFetches(
+      await this.command("UID FETCH", [uids.join(","), `(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[]<0.${maxBytes}>)`]),
+    );
+  }
+
   /**
    * Save a copy of a message that was just sent into the Sent folder, marked as read.
    * Only works on a client made with appendFolder, and only into that folder.
@@ -342,8 +387,11 @@ export class ImapClient {
   }
 
   async logout() {
+    // Send LOGOUT and close without waiting for BYE: the TCP close is enough, and
+    // waiting on a slow server only adds latency after the useful work is done.
     try {
-      await this.withTimeout(this.command("LOGOUT"), "signing out");
+      const tag = `A${++this.tagCounter}`;
+      await this.writer?.write(encoder.encode(`${tag} LOGOUT\r\n`));
     } catch {
       /* ignore */
     }
@@ -372,6 +420,19 @@ export interface FetchedMessage {
   size?: number;
   /** The BODY[...] literal: header block or full raw message. */
   body?: Uint8Array;
+}
+
+function parseFetches(res: ImapResponse[]): FetchedMessage[] {
+  return res.map(parseFetch).filter((m): m is FetchedMessage => m !== null);
+}
+
+function parseSearch(res: ImapResponse[]): number[] {
+  const uids: number[] = [];
+  for (const r of res) {
+    const m = /^SEARCH(?: (.*))?$/i.exec(r.text);
+    if (m?.[1]) uids.push(...m[1].trim().split(/\s+/).map(Number).filter(Number.isFinite));
+  }
+  return uids.sort((a, b) => a - b);
 }
 
 /** Parse an untagged "n FETCH (...)" response. */
@@ -451,4 +512,20 @@ export function encodeMailboxName(name: string): string {
 export function imapDate(d: Date): string {
   const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
   return `${d.getUTCDate()}-${months[d.getUTCMonth()]}-${d.getUTCFullYear()}`;
+}
+
+export interface MailboxStatus {
+  exists: number;
+  uidvalidity: number;
+  uidnext: number;
+}
+
+function parseCapabilityList(text: string, into: Set<string>) {
+  const tagged = /\[CAPABILITY ([^\]]+)\]/i.exec(text);
+  const plain = /^CAPABILITY (.*)$/i.exec(text);
+  const list = tagged?.[1] ?? plain?.[1];
+  if (!list) return;
+  list.split(/\s+/).forEach((c) => {
+    if (c) into.add(c.toUpperCase());
+  });
 }

@@ -55,6 +55,11 @@ console.log("search_mail account=local:", other.err ? other.text : JSON.parse(ot
 console.log("list_folders:", (await call("list_folders", {})).text.replace(/\s+/g, " "));
 const s = await call("search_mail", { limit: 5 });
 console.log("search_mail:", JSON.parse(s.text).messages.map((m) => `${m.uid} ${m.subject}`).join(" | "));
+const chk = await call("check_inbox", { all_accounts: true });
+console.log("check_inbox:", JSON.parse(chk.text).accounts.map((a) => a.error ?? a.folders.map((f) => `${f.folder} ${f.unread} unread`).join(", ")).join(" | "));
+console.log("read_messages:", JSON.parse((await call("read_messages", { uids: [101, 102, 103] })).text).messages.map((m) => m.error ?? m.subject).join(" | "));
+const th = await call("read_thread", { uid: 101 });
+console.log("read_thread:", th.err ? th.text : JSON.parse(th.text).messages.map((m) => m.subject).join(" | "));
 const rd = await call("read_message", { uid: 101 });
 const m = JSON.parse(rd.text); console.log("read_message:", m.subject, "|", m.body.slice(0, 50), "|", m.attachments.map((x) => x.name));
 console.log("read personal mail:", await call("read_message", { uid: 102 }));

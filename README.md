@@ -1,8 +1,9 @@
 # Salata Mail connector
 
-Version 3 can use several mail accounts at once: your salataventures.com iCloud
-mailbox plus Gmail, iCloud, Yahoo, AOL, Fastmail or any other IMAP account.
-See "More accounts" below.
+Version 4 is faster and adds tools for conversations, batches and attachments; see
+"Version 4" below. It works with several mail accounts at once: your
+salataventures.com iCloud mailbox plus Gmail, iCloud, Yahoo, AOL, Fastmail or any
+other IMAP account. See "More accounts" below.
 
 Lets Claude (including Claude Duet on your phone) and Grok search, read and send
 salataventures.com mail through your iCloud mailbox. It runs on your own
@@ -12,8 +13,9 @@ encrypted).
 
 ## What it can and can't do
 
-- **Can:** list folders, search mail (by words, sender, recipient, subject, dates,
-  unread), and read one message with its attachment names.
+- **Can:** list folders, check INBOX and Junk in one step (`check_inbox`), search
+  mail (by words, sender, recipient, subject, dates, unread), read messages or
+  whole conversations, and open text and image attachments.
 - **Can send:** plain-text mail and threaded replies from gabriel@salataventures.com
   (the `send_mail` tool). It sends the moment it's called and can't be recalled, so
   the tool tells the AI to send only what you've approved, and marks itself so apps
@@ -69,7 +71,10 @@ Node.js (nodejs.org, LTS version).
 Unzip the new version anywhere, open Terminal in that folder and run
 `bash scripts/update.sh`. It installs packages, finds the sign-in storage your
 connector already uses, and puts the new version online at the same address. Your
-secrets stay as they are, and Claude and Grok stay connected.
+secrets stay as they are, and Claude and Grok stay connected. Version 4 does not
+need a new KV namespace: it reuses `OAUTH_KV` with keys prefixed `mail-cache:v4:`.
+An optional `MAIL_CACHE` binding can be added in `wrangler.jsonc` if you want the
+cache in its own namespace.
 
 Sending signs in to iCloud with your iCloud address (your `ICLOUD_USERNAME` with
 @icloud.com added) and the same app-specific password. If sending says iCloud
@@ -147,9 +152,51 @@ To see why a message landed in Junk, ask your AI to read it with delivery header
 - Headers are checked for line breaks and addresses are validated, so an email
   can't be tricked into adding hidden recipients.
 
+## Version 4: speed and new tools
+
+- **Listing recent mail** reads headers from the end of the folder instead of
+  searching all of it. If recent mail rarely passes the domain filter, it lets the
+  server search after 300 messages. Any search filter still uses the server's search.
+- **A cache** answers repeats within a minute without contacting the mail server.
+  After that, one small update picks up new, read and deleted mail. `fresh: true`
+  skips the cache.
+- **One sign-in** covers INBOX and the junk folder (`check_inbox`), several folders
+  (`search_mail` with `folders`) or several messages (`read_messages`).
+- **New tools:** `check_inbox` (with `all_accounts`), `read_messages` (up to 20),
+  `read_thread` (a conversation including your replies) and `read_attachment` (text
+  and images; not PDF or Office files). `search_mail` can page with `before_uid`.
+
+**One change from version 3:** in a plain listing with a domain filter,
+`total_matches` can be a minimum, marked `total_is_minimum`. Counting everything is
+what made version 3 slow. Set `exact_total: true` for the full count.
+
+**What the cache stores:** recent message summaries for up to a day and messages
+you open for 10 minutes, in your own Cloudflare KV. That is private mail content.
+Passwords and sign-in names are never stored. It uses the `OAUTH_KV` storage unless
+you add a `MAIL_CACHE` binding, and writes only when something changed, because the
+free plan's daily KV writes are shared with sign-in. A message's unread mark can be
+up to 10 minutes old in `read_message`.
+
+### Benchmark
+
+Check INBOX and Junk, then read 5 messages, with a 2,000-message INBOX on the
+stand-in server (`npm test` runs it):
+
+| | v3 | v4, nothing cached | v4, repeated within a minute |
+| --- | ---: | ---: | ---: |
+| Time | 1.75 s | 0.65 s (2.7x faster) | about 0 s, no mail server contact |
+| Sign-ins | 7 | 2 | 0 |
+| Commands | 37 | 13 | 0 |
+| Messages searched | 2,040 | 0 | 0 |
+
+This uses a 20 ms network round-trip and counts the server's own search and sign-in
+time as zero. It has not been measured against iCloud. Real search time would add to
+v3 only; real sign-in time would add to both.
+
 ## For developers
 
 - `npm test` runs the tests against a stand-in mailbox (no real mail involved).
+- `npm run typecheck` checks the Worker sources.
 - `npm run dev` runs locally. For a fully local run, start the stand-in mailbox with
   `node --experimental-strip-types scripts/fake-imap-server.ts 14300`, put test
   values in `.dev.vars` (`IMAP_HOST=127.0.0.1`, `IMAP_PORT=14300`,
@@ -161,5 +208,6 @@ To see why a message landed in Junk, ask your AI to read it with delivery header
   end of the e2e command.
 - Code: `src/imap.ts` (read-only IMAP client), `src/smtp.ts` (SMTP client with
   STARTTLS), `src/compose.ts` (builds the email), `src/mail.ts` (search, read,
-  send, domain filter), `src/server.ts` (MCP tools), `src/index.ts` (OAuth sign-in
-  and the `/mcp` endpoint).
+  send, domain filter, tail-window listing), `src/cache.ts` (optional KV cache),
+  `src/server.ts` (MCP tools), `src/index.ts` (OAuth sign-in and the `/mcp`
+  endpoint).
