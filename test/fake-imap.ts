@@ -24,15 +24,14 @@ export interface FakeImapStats {
   connections: number;
   commands: number;
   logins: number;
+  /** Searches that must look inside messages (headers, text). A plain UNSEEN search reads flags only and isn't counted. */
   searches: number;
-  /** Messages the server walked during UID SEARCH (full-mailbox scans). */
+  /** Messages in the folder at each such search. */
   searchScanned: number;
   fetches: number;
   /** Messages returned by FETCH / UID FETCH. */
   fetchReturned: number;
   examines: number;
-  /** Modelled IMAP cost in milliseconds (no real sleeping). */
-  simulatedMs: number;
 }
 
 const crlf = (s: string) => s.replace(/\r?\n/g, "\r\n");
@@ -136,6 +135,12 @@ function matches(m: FakeMessage, toks: Tok[]): { ok: boolean; rest: Tok[] } {
     case "CC":
     case "SUBJECT":
       return take((a) => lower(header(m.raw, key === "SUBJECT" ? "Subject" : key)).includes(lower(a)));
+    case "HEADER": {
+      const [name, value, ...r] = rest;
+      return { ok: lower(header(m.raw, name.v)).includes(lower(value.v)), rest: r };
+    }
+    case "UID":
+      return take((a) => expandMessageSet(a, [m.uid]).length > 0);
     case "TEXT":
       return take((a) => lower(m.raw).includes(lower(a)));
     case "SINCE":
@@ -189,21 +194,11 @@ function nextUid(folder: FakeMessage[]): number {
   return Math.max(0, ...folder.map((m) => m.uid)) + 1;
 }
 
-const COST = {
-  connect: 45,
-  capability: 6,
-  login: 28,
-  list: 8,
-  examine: 10,
-  // iCloud UID SEARCH OR OR across a large mailbox is the v3 bottleneck.
-  searchPerMessage: 2.2,
-  fetchPerMessage: 0.35,
-  logout: 4,
-};
-
 export function startFakeImap(
   box: FakeMailbox,
   port = 0,
+  /** Delay before each batch of client data is handled, standing in for one network round-trip. */
+  rttMs = 0,
 ): Promise<{ port: number; log: string[]; stats: FakeImapStats; resetStats: () => void; close: () => void }> {
   const log: string[] = [];
   const stats: FakeImapStats = {
@@ -215,7 +210,6 @@ export function startFakeImap(
     fetches: 0,
     fetchReturned: 0,
     examines: 0,
-    simulatedMs: 0,
   };
   const resetStats = () => {
     stats.connections = 0;
@@ -226,12 +220,10 @@ export function startFakeImap(
     stats.fetches = 0;
     stats.fetchReturned = 0;
     stats.examines = 0;
-    stats.simulatedMs = 0;
     log.length = 0;
   };
   const server = net.createServer((sock) => {
     stats.connections++;
-    stats.simulatedMs += COST.connect;
     let selected: FakeMessage[] | null = null;
     let selectedName = "";
     let buf = Buffer.alloc(0);
@@ -255,21 +247,17 @@ export function startFakeImap(
       const okDone = (t = "done") => send(`${tag} OK ${t}\r\n`);
       switch (cmd) {
         case "CAPABILITY":
-          stats.simulatedMs += COST.capability;
           send("* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\n");
           return okDone();
         case "LOGIN":
           stats.logins++;
-          stats.simulatedMs += COST.login;
           if (args[0].v === box.user && args[1].v === box.pass) return okDone("LOGIN completed");
           return send(`${tag} NO [AUTHENTICATIONFAILED] Authentication failed\r\n`);
         case "LIST":
-          stats.simulatedMs += COST.list;
           for (const f of Object.keys(box.folders)) send(`* LIST (\\HasNoChildren) "/" "${f}"\r\n`);
           return okDone();
         case "EXAMINE": {
           stats.examines++;
-          stats.simulatedMs += COST.examine;
           const f = box.folders[args[0].v];
           if (!f) return send(`${tag} NO no such folder\r\n`);
           selected = f;
@@ -283,9 +271,10 @@ export function startFakeImap(
         }
         case "UID SEARCH": {
           if (!selected) return send(`${tag} BAD no folder\r\n`);
-          stats.searches++;
-          stats.searchScanned += selected.length;
-          stats.simulatedMs += COST.searchPerMessage * selected.length;
+          if (!/^UID SEARCH UNSEEN$/i.test(rest)) {
+            stats.searches++;
+            stats.searchScanned += selected.length;
+          }
           let crit = args;
           if (crit[0]?.v.toUpperCase() === "CHARSET") crit = crit.slice(2);
           const hits = selected.filter((m) => {
@@ -343,7 +332,6 @@ export function startFakeImap(
           });
           stats.fetches++;
           stats.fetchReturned += returned;
-          stats.simulatedMs += COST.fetchPerMessage * Math.max(returned, 1);
           return okDone();
         }
         case "APPEND": {
@@ -356,7 +344,6 @@ export function startFakeImap(
           return okDone(`[APPENDUID 1 ${uid}] APPEND completed`);
         }
         case "LOGOUT":
-          stats.simulatedMs += COST.logout;
           send("* BYE logging out\r\n");
           okDone();
           return sock.end();
@@ -365,7 +352,7 @@ export function startFakeImap(
       }
     };
 
-    sock.on("data", (chunk) => {
+    const receive = (chunk: Buffer) => {
       buf = Buffer.concat([buf, chunk]);
       for (;;) {
         if (literalNeed > 0) {
@@ -390,7 +377,8 @@ export function startFakeImap(
         pending = "";
         handle(full);
       }
-    });
+    };
+    sock.on("data", (chunk: Buffer) => void (rttMs ? setTimeout(receive, rttMs, chunk) : receive(chunk)));
     sock.on("error", () => {});
     send("* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN] fake IMAP ready\r\n");
   });

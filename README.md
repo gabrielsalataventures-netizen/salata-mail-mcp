@@ -1,10 +1,9 @@
 # Salata Mail connector
 
-Version 4 keeps every version 3 tool, sign-in and safety rule, and makes
-checking, searching and reading mail much faster on iCloud (`imap.mail.me.com`)
-and other IMAP providers. Version 3 can use several mail accounts at once: your
-salataventures.com iCloud mailbox plus Gmail, iCloud, Yahoo, AOL, Fastmail or
-any other IMAP account. See "More accounts" below.
+Version 4 is faster and adds tools for conversations, batches and attachments; see
+"Version 4" below. It works with several mail accounts at once: your
+salataventures.com iCloud mailbox plus Gmail, iCloud, Yahoo, AOL, Fastmail or any
+other IMAP account. See "More accounts" below.
 
 Lets Claude (including Claude Duet on your phone) and Grok search, read and send
 salataventures.com mail through your iCloud mailbox. It runs on your own
@@ -15,8 +14,8 @@ encrypted).
 ## What it can and can't do
 
 - **Can:** list folders, check INBOX and Junk in one step (`check_inbox`), search
-  mail (by words, sender, recipient, subject, dates, unread), and read one
-  message with its attachment names.
+  mail (by words, sender, recipient, subject, dates, unread), read messages or
+  whole conversations, and open text and image attachments.
 - **Can send:** plain-text mail and threaded replies from gabriel@salataventures.com
   (the `send_mail` tool). It sends the moment it's called and can't be recalled, so
   the tool tells the AI to send only what you've approved, and marks itself so apps
@@ -153,59 +152,46 @@ To see why a message landed in Junk, ask your AI to read it with delivery header
 - Headers are checked for line breaks and addresses are validated, so an email
   can't be tricked into adding hidden recipients.
 
-## Version 4 speed
+## Version 4: speed and new tools
 
-Version 3 signed in to IMAP from scratch on every tool call, and `search_mail`
-ran a full-mailbox `UID SEARCH OR OR TO/CC/FROM` even to list the newest 15
-messages. Checking INBOX, checking Junk and reading one message meant three cold
-TLS logins and two scans of thousands of messages.
+- **Listing recent mail** reads headers from the end of the folder instead of
+  searching all of it. If recent mail rarely passes the domain filter, it lets the
+  server search after 300 messages. Any search filter still uses the server's search.
+- **A cache** answers repeats within a minute without contacting the mail server.
+  After that, one small update picks up new, read and deleted mail. `fresh: true`
+  skips the cache.
+- **One sign-in** covers INBOX and the junk folder (`check_inbox`), several folders
+  (`search_mail` with `folders`) or several messages (`read_messages`).
+- **New tools:** `check_inbox` (with `all_accounts`), `read_messages` (up to 20),
+  `read_thread` (a conversation including your replies) and `read_attachment` (text
+  and images; not PDF or Office files). `search_mail` can page with `before_uid`.
 
-Version 4 changes that in four ways:
+**One change from version 3:** in a plain listing with a domain filter,
+`total_matches` can be a minimum, marked `total_is_minimum`. Counting everything is
+what made version 3 slow. Set `exact_total: true` for the full count.
 
-1. **Tail-window listing.** Recent mail is read from the end of the folder
-   (`EXISTS` / `UIDNEXT` from read-only `EXAMINE`, then `FETCH` of the newest
-   50–100 messages, expanding only if domain filtering drops too many). Deep
-   filters (`text`, `from`, `to`, `subject`, `before`) still use server-side
-   `UID SEARCH`, combined with `SINCE` when given. Domain filtering (`inDomain`)
-   and the summary fields are unchanged.
-2. **Short-lived cache.** Folder header indexes are keyed by account, folder and
-   `UIDVALIDITY`, with a `UIDNEXT` watermark. A warm call is either a cache hit
-   or a tiny delta `UID FETCH (lastUid+1):*`. Parsed `read_message` results are
-   cached by account, folder, `UIDVALIDITY` and `UID` (those ids stay stable
-   until the folder is rebuilt). Pass `fresh: true` to skip the cache. Secrets
-   and passwords are never written to cache. If no cache binding works, the
-   Worker still runs.
-3. **One session for INBOX and Junk.** `check_inbox` (and `search_mail` with
-   `folders`) opens one TLS login and examines each folder on that session.
-4. **Fewer IMAP round-trips.** The greeting's `CAPABILITY` is reused, only the
-   headers the tools need are fetched, folders stay `EXAMINE` read-only, and
-   bodies are still read with `BODY.PEEK`. Logout is sent and the socket is
-   closed without waiting on a slow `BYE`.
+**What the cache stores:** recent message summaries for up to a day and messages
+you open for 10 minutes, in your own Cloudflare KV. That is private mail content.
+Passwords and sign-in names are never stored. It uses the `OAUTH_KV` storage unless
+you add a `MAIL_CACHE` binding, and writes only when something changed, because the
+free plan's daily KV writes are shared with sign-in. A message's unread mark can be
+up to 10 minutes old in `read_message`.
 
-Existing tools (`list_accounts`, `list_folders`, `search_mail`, `read_message`,
-`send_mail`), OAuth, the `/mcp` endpoint, secrets, domain filtering and
-`send_mail` confirmation rules are unchanged.
+### Benchmark
 
-### Benchmark (2,000-message stand-in mailbox)
+Check INBOX and Junk, then read 5 messages, with a 2,000-message INBOX on the
+stand-in server (`npm test` runs it):
 
-`npm test` runs a 2,000-message mailbox through the version 3 pattern (full
-`UID SEARCH` of INBOX, full search of Junk, then one read: three cold logins)
-and the version 4 pattern (`check_inbox` tail windows, then a cached read).
-Simulated IMAP cost uses the stand-in server's timings, including a slower
-per-message `UID SEARCH` to model iCloud scanning a large folder.
-
-| | v3 | v4 cold | v4 warm cache |
+| | v3 | v4, nothing cached | v4, repeated within a minute |
 | --- | ---: | ---: | ---: |
-| IMAP logins | 3 | 2 | 0 |
-| IMAP commands | 14 | 11 | 0 |
-| Messages walked by `UID SEARCH` | 2,040 | 0 | 0 |
-| Messages fetched | 61 | 91 | 0 |
-| Simulated latency | 4,770 ms | 224 ms | 0 ms |
-| Repeat `read_message` | (full login) | | 0 ms |
+| Time | 1.75 s | 0.65 s (2.7x faster) | about 0 s, no mail server contact |
+| Sign-ins | 7 | 2 | 0 |
+| Commands | 37 | 13 | 0 |
+| Messages searched | 2,040 | 0 | 0 |
 
-That is a **22.4×** cut in scanned messages and a **21.3×** cut in simulated
-latency on the first v4 check, and a **14×** cut in round-trips once the cache
-is warm. Repeated reads stay under 50 ms.
+This uses a 20 ms network round-trip and counts the server's own search and sign-in
+time as zero. It has not been measured against iCloud. Real search time would add to
+v3 only; real sign-in time would add to both.
 
 ## For developers
 

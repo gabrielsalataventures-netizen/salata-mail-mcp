@@ -1,16 +1,17 @@
 /**
- * Optional mail cache. Folder header indexes and parsed message bodies are
- * stored; credentials, passwords and OAuth tokens never are.
+ * Optional mail cache: recent message summaries per folder, folder names, and
+ * parsed messages. It holds mail content, so treat its storage as private. It
+ * never holds passwords or sign-in tokens.
  *
- * Cloudflare KV is used when a MAIL_CACHE binding exists. If it doesn't, the
- * existing OAUTH_KV namespace is reused with a dedicated `mail-cache:v4:`
- * prefix. If neither binding is present the Worker still runs, just without
- * caching.
+ * Two layers: memory in the running Worker (free, lost when it restarts) and
+ * Cloudflare KV. KV's daily write allowance is shared with OAuth sign-in, so
+ * KV is only written when something changed.
  */
 
 export interface CacheStore {
   get(key: string): Promise<string | null>;
   put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>;
+  delete(key: string): Promise<void>;
 }
 
 export interface CachedSummary {
@@ -28,135 +29,89 @@ export interface CachedSummary {
 export interface FolderIndex {
   uidvalidity: number;
   uidnext: number;
-  lastUid: number;
   exists: number;
+  /** When the mail server last confirmed this index. */
   cachedAt: number;
-  /** Domain-filtered summaries, newest UID first. */
+  /** The newest messages that pass the domain filter, newest first, with no gaps. */
   messages: CachedSummary[];
-  /** True when every message in the folder has been summarised. */
+  /** True when no older message passes the filter. */
   complete: boolean;
+  /** Unread messages that pass the filter; not exact when older unread mail wasn't examined. */
+  unread?: { count: number; exact: boolean };
+}
+
+export interface CachedMessage<T = unknown> {
+  uidvalidity: number;
+  cachedAt: number;
+  value: T;
 }
 
 export interface MailCache {
-  getFolder(account: string, folder: string, uidvalidity: number): Promise<FolderIndex | null>;
-  putFolder(account: string, folder: string, index: FolderIndex): Promise<void>;
-  getFolderMeta(account: string, folder: string): Promise<{ uidvalidity: number; uidnext: number } | null>;
-  putFolderMeta(account: string, folder: string, uidvalidity: number, uidnext: number): Promise<void>;
-  getMessage(account: string, folder: string, uidvalidity: number, uid: number, variant: string): Promise<unknown | null>;
-  putMessage(account: string, folder: string, uidvalidity: number, uid: number, variant: string, value: unknown): Promise<void>;
+  get<T>(key: string): Promise<T | null>;
+  /** `persist: false` updates memory only, for changes not worth a KV write. */
+  put(key: string, value: unknown, ttlSec: number, persist?: boolean): Promise<void>;
+  drop(key: string): Promise<void>;
 }
 
-/** Cloudflare KV requires expirationTtl of at least 60 seconds. */
-export const FOLDER_TTL_SEC = 60;
-export const MESSAGE_TTL_SEC = 300;
-export const META_TTL_SEC = 300;
+/** A listing confirmed this recently is returned without contacting the mail server. */
+export const FOLDER_FRESH_MS = 60_000;
+/** Older indexes are kept this long as the starting point for a small update. */
+export const FOLDER_TTL_SEC = 24 * 3600;
+export const FOLDER_NAMES_TTL_SEC = 24 * 3600;
+export const MESSAGE_TTL_SEC = 600;
 
-const SECRET_KEY = /pass(word)?|secret|token|credential|authorization/i;
+type MemoryEntry = { value: string; exp: number };
+const MEMORY_LIMIT = 200;
+const workerMemory = new Map<string, MemoryEntry>();
 
-function assertNoSecrets(value: unknown, path = "cache") {
-  if (!value || typeof value !== "object") return;
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-    if (SECRET_KEY.test(k)) throw new Error(`Refusing to cache secret field ${path}.${k}`);
-    assertNoSecrets(v, `${path}.${k}`);
-  }
+export interface CacheOptions {
+  prefix: string;
+  memory?: Map<string, MemoryEntry>;
+  /** Runs KV writes after the response, e.g. ctx.waitUntil. */
+  defer?: (work: Promise<unknown>) => void;
 }
 
-function folderKey(prefix: string, account: string, folder: string, uidvalidity: number) {
-  return `${prefix}idx:${account}:${folder}:${uidvalidity}`;
-}
-function metaKey(prefix: string, account: string, folder: string) {
-  return `${prefix}meta:${account}:${folder}`;
-}
-function messageKey(prefix: string, account: string, folder: string, uidvalidity: number, uid: number, variant: string) {
-  return `${prefix}msg:${account}:${folder}:${uidvalidity}:${uid}:${variant}`;
-}
-
-async function readJson<T>(store: CacheStore, key: string): Promise<T | null> {
-  try {
-    const raw = await store.get(key);
-    if (!raw) return null;
-    return JSON.parse(raw) as T;
-  } catch {
-    return null;
-  }
-}
-
-async function writeJson(store: CacheStore, key: string, value: unknown, ttl: number) {
-  assertNoSecrets(value);
-  try {
-    await store.put(key, JSON.stringify(value), { expirationTtl: ttl });
-  } catch {
-    /* Cache writes are best-effort: a KV failure must never fail a mail read. */
-  }
-}
-
-export function createKvMailCache(store: CacheStore, prefix = "mail-cache:v4:"): MailCache {
-  return {
-    async getFolder(account, folder, uidvalidity) {
-      return readJson<FolderIndex>(store, folderKey(prefix, account, folder, uidvalidity));
-    },
-    async putFolder(account, folder, index) {
-      await writeJson(store, folderKey(prefix, account, folder, index.uidvalidity), index, FOLDER_TTL_SEC);
-      await writeJson(
-        store,
-        metaKey(prefix, account, folder),
-        { uidvalidity: index.uidvalidity, uidnext: index.uidnext },
-        META_TTL_SEC,
-      );
-    },
-    async getFolderMeta(account, folder) {
-      return readJson<{ uidvalidity: number; uidnext: number }>(store, metaKey(prefix, account, folder));
-    },
-    async putFolderMeta(account, folder, uidvalidity, uidnext) {
-      await writeJson(store, metaKey(prefix, account, folder), { uidvalidity, uidnext }, META_TTL_SEC);
-    },
-    async getMessage(account, folder, uidvalidity, uid, variant) {
-      return readJson(store, messageKey(prefix, account, folder, uidvalidity, uid, variant));
-    },
-    async putMessage(account, folder, uidvalidity, uid, variant, value) {
-      await writeJson(store, messageKey(prefix, account, folder, uidvalidity, uid, variant), value, MESSAGE_TTL_SEC);
-    },
+/** Every operation is best-effort: a cache failure must never fail a mail read. */
+export function createMailCache(store: CacheStore, { prefix, memory, defer }: CacheOptions): MailCache {
+  const remember = (key: string, value: string, ttlSec: number) => {
+    if (!memory) return;
+    memory.delete(key);
+    memory.set(key, { value, exp: Date.now() + ttlSec * 1000 });
+    if (memory.size > MEMORY_LIMIT) memory.delete(memory.keys().next().value!);
   };
-}
-
-/** In-memory cache for tests. Honours the same TTL rules without Cloudflare. */
-export function createMemoryMailCache(now: () => number = () => Date.now()): MailCache & { store: Map<string, { value: string; exp: number }> } {
-  const store = new Map<string, { value: string; exp: number }>();
-  const kv: CacheStore = {
-    async get(key) {
-      const hit = store.get(key);
-      if (!hit) return null;
-      if (hit.exp && hit.exp <= now()) {
-        store.delete(key);
+  const run = async (work: Promise<unknown>) => {
+    const safe = work.catch(() => undefined);
+    if (defer) defer(safe);
+    else await safe;
+  };
+  return {
+    async get<T>(key: string) {
+      const k = prefix + key;
+      try {
+        const hit = memory?.get(k);
+        if (hit && hit.exp > Date.now()) return JSON.parse(hit.value) as T;
+        const raw = await store.get(k);
+        return raw ? (JSON.parse(raw) as T) : null;
+      } catch {
         return null;
       }
-      return hit.value;
     },
-    async put(key, value, options) {
-      const ttl = options?.expirationTtl ?? 0;
-      store.set(key, { value, exp: ttl ? now() + ttl * 1000 : 0 });
+    async put(key, value, ttlSec, persist = true) {
+      const text = JSON.stringify(value);
+      remember(prefix + key, text, ttlSec);
+      if (persist || !memory) await run(store.put(prefix + key, text, { expirationTtl: ttlSec }));
+    },
+    async drop(key) {
+      memory?.delete(prefix + key);
+      await run(store.delete(prefix + key));
     },
   };
-  return Object.assign(createKvMailCache(kv, "mem:"), { store });
 }
 
-export function resolveMailCache(env: { MAIL_CACHE?: CacheStore; OAUTH_KV?: CacheStore }): MailCache | undefined {
-  if (env.MAIL_CACHE) return createKvMailCache(env.MAIL_CACHE, "v4:");
-  if (env.OAUTH_KV) return createKvMailCache(env.OAUTH_KV, "mail-cache:v4:");
-  return undefined;
+export function resolveMailCache(
+  env: { MAIL_CACHE?: CacheStore; OAUTH_KV?: CacheStore },
+  defer?: CacheOptions["defer"],
+): MailCache | undefined {
+  const store = env.MAIL_CACHE ?? env.OAUTH_KV;
+  return store && createMailCache(store, { prefix: "mail-cache:v4:", memory: workerMemory, defer });
 }
-
-export const noopMailCache: MailCache = {
-  async getFolder() {
-    return null;
-  },
-  async putFolder() {},
-  async getFolderMeta() {
-    return null;
-  },
-  async putFolderMeta() {},
-  async getMessage() {
-    return null;
-  },
-  async putMessage() {},
-};

@@ -104,13 +104,13 @@ function mailConfig(a: ResolvedAccount, helo: string | undefined, cache: MailCon
   };
 }
 
-function accountSet(env: Env): { accounts: MailAccount[]; problems: string[] } {
+function accountSet(env: Env, ctx?: ExecutionContext): { accounts: MailAccount[]; problems: string[] } {
   const { accounts, problems } = loadAccounts(env as unknown as LegacyEnv & Record<string, unknown>);
   const helo = env.SMTP_HELO?.trim() || undefined;
-  const cache = resolveMailCache({
-    MAIL_CACHE: env.MAIL_CACHE as CacheStore | undefined,
-    OAUTH_KV: env.OAUTH_KV as CacheStore | undefined,
-  });
+  const cache = resolveMailCache(
+    { MAIL_CACHE: env.MAIL_CACHE as CacheStore | undefined, OAUTH_KV: env.OAUTH_KV as CacheStore | undefined },
+    ctx && ((work) => ctx.waitUntil(work)),
+  );
   return {
     accounts: accounts.map((a) => ({ id: a.id, label: a.label, email: a.email, cfg: mailConfig(a, helo, cache) })),
     problems,
@@ -124,7 +124,7 @@ const mcpHandler = {
     if (!auth || !auth.scope.includes(SCOPE)) {
       return new Response("Forbidden", { status: 403 });
     }
-    const { accounts, problems } = accountSet(env);
+    const { accounts, problems } = accountSet(env, ctx);
     if (!accounts.length) {
       return new Response("No mail account is set up yet", { status: 503 });
     }

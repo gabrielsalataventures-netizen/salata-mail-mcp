@@ -1,7 +1,9 @@
 import PostalMime from "postal-mime";
 import { Address, composeMessage, parseAddress, splitMessageIds } from "./compose";
-import { FOLDER_TTL_SEC, type MailCache } from "./cache";
-import { Arg, Connector, FetchedMessage, ImapClient, MailboxStatus, imapDate } from "./imap";
+import {
+  type CachedMessage, FOLDER_FRESH_MS, FOLDER_NAMES_TTL_SEC, FOLDER_TTL_SEC, type FolderIndex, MESSAGE_TTL_SEC, type MailCache,
+} from "./cache";
+import { Arg, Connector, FetchedMessage, ImapClient, ImapError, MailboxStatus, imapDate } from "./imap";
 import { SmtpClient, SmtpStream, smtpUsernames } from "./smtp";
 
 export interface SendConfig {
@@ -31,9 +33,9 @@ export interface MailConfig {
   domain: string;
   /** Present when sending is switched on. */
   send?: SendConfig;
-  /** Short account name used as a cache key. Never a password. */
+  /** Short account name used as a cache key. */
   accountId?: string;
-  /** Optional header/body cache. Absent: every call talks to IMAP as version 3 did. */
+  /** Optional cache. Absent: every call asks the mail server. */
   cache?: MailCache;
 }
 
@@ -49,22 +51,14 @@ export interface MessageSummary {
   size_kb?: number;
 }
 
-export interface FolderSearchResult {
-  folder: string;
-  total_matches: number;
-  total_matches_exact?: boolean;
-  returned: number;
-  messages: MessageSummary[];
-  exists?: number;
-  unread?: number;
-}
-
 const MAX_RAW_BYTES = 2 * 1024 * 1024;
 const MAX_BODY_CHARS = 20000;
-const TAIL_WINDOW_MIN = 50;
-const TAIL_WINDOW_MAX = 100;
-const SPAM_FOLDERS = ["Junk", "Junk E-mail", "Spam", "[Gmail]/Spam", "Bulk Mail", "Bulk"];
+/** After reading this many recent headers without filling the list, let the server search instead. */
+const MAX_TAIL_SCAN = 300;
+const MAX_INDEXED = 200;
+const JUNK_NAME = /^(\[gmail\]\/)?(junk|junk e-?mail|spam|bulk|bulk mail)$/i;
 
+type Email = Awaited<ReturnType<typeof PostalMime.parse>>;
 type Addr = { name?: string; address?: string; group?: Addr[] };
 
 function fmtAddrs(list: Addr[] | Addr | undefined): string {
@@ -105,19 +99,48 @@ function domainCriteria(domain: string): Arg[] {
   return ["OR", "OR", "TO", d, "CC", d, "FROM", d];
 }
 
-function accountKey(cfg: MailConfig): string {
-  return (cfg.accountId || "default").toLowerCase();
+/** A short one-way fingerprint, so the sign-in name (a secret) isn't written into cache keys. */
+function fingerprint(value: string): string {
+  let a = 0xdeadbeef;
+  let b = 0x41c6ce57;
+  for (let i = 0; i < value.length; i++) {
+    a = Math.imul(a ^ value.charCodeAt(i), 2654435761);
+    b = Math.imul(b ^ value.charCodeAt(i), 1597334677);
+  }
+  return (a >>> 0).toString(36) + (b >>> 0).toString(36);
 }
 
-async function withMailbox<T>(cfg: MailConfig, fn: (c: ImapClient) => Promise<T>): Promise<T> {
-  const client = new ImapClient(cfg.connector);
-  try {
+/** Changing the sign-in or the domain filter changes the key, so nothing cached under the old one is served. */
+function cacheKey(cfg: MailConfig, kind: "idx" | "msg" | "folders", folder = ""): string {
+  const scope = `${encodeURIComponent(cfg.accountId ?? "default")}:${fingerprint(`${cfg.username}\n${cfg.domain}`)}`;
+  return `${kind}:${scope}:${encodeURIComponent(folder)}`;
+}
+
+/** Signs in on first use, so work answered from the cache never connects. */
+type OpenMailbox = () => Promise<ImapClient>;
+
+async function withMailbox<T>(cfg: MailConfig, fn: (open: OpenMailbox) => Promise<T>): Promise<T> {
+  let client: ImapClient | undefined;
+  let ready: Promise<ImapClient> | undefined;
+  const connect = async () => {
+    client = new ImapClient(cfg.connector);
     await client.connect();
     await client.login(cfg.username, cfg.password);
-    return await fn(client);
+    return client;
+  };
+  try {
+    return await fn(() => (ready ??= connect()));
   } finally {
-    await client.logout();
+    await client?.logout();
   }
+}
+
+const isUnread = (m: FetchedMessage) => !m.flags.some((f) => f.toLowerCase() === "\\seen");
+
+/** Null for a missing or malformed Date header, so one bad message can't fail a whole listing. */
+function isoDate(value: string | undefined): string | null {
+  const d = new Date(value ?? NaN);
+  return isNaN(d.getTime()) ? null : d.toISOString();
 }
 
 async function summarize(m: FetchedMessage, folder: string, domain: string): Promise<MessageSummary | null> {
@@ -132,18 +155,18 @@ async function summarize(m: FetchedMessage, folder: string, domain: string): Pro
   return {
     uid: m.uid,
     folder,
-    date: email.date ? new Date(email.date).toISOString() : m.internalDate ?? null,
+    date: isoDate(email.date) ?? m.internalDate ?? null,
     from: fmtAddrs(email.from as Addr),
     to: fmtAddrs(email.to as Addr[]),
     ...(email.cc && (email.cc as Addr[]).length ? { cc: fmtAddrs(email.cc as Addr[]) } : {}),
     subject: email.subject ?? "(no subject)",
-    unread: !m.flags.some((f) => f.toLowerCase() === "\\seen"),
+    unread: isUnread(m),
     ...(m.size ? { size_kb: Math.max(1, Math.round(m.size / 1024)) } : {}),
   };
 }
 
 export async function listFolders(cfg: MailConfig) {
-  return withMailbox(cfg, (c) => c.listFolders());
+  return withMailbox(cfg, async (open) => (await open()).listFolders());
 }
 
 export interface SearchOptions {
@@ -158,7 +181,11 @@ export interface SearchOptions {
   before?: string;
   unread_only?: boolean;
   limit?: number;
-  /** Bypass the short-TTL cache and talk to IMAP. */
+  /** Only messages with a lower uid: the next page of older mail. */
+  before_uid?: number;
+  /** Count every match, even when that needs a full search. */
+  exact_total?: boolean;
+  /** Bypass the cache and ask the mail server. */
   fresh?: boolean;
 }
 
@@ -168,270 +195,206 @@ function parseDay(value: string, field: string): Date {
   return d;
 }
 
-function needsDeepSearch(opts: SearchOptions): boolean {
-  return Boolean(opts.text || opts.from || opts.to || opts.subject || opts.before);
+/** Every filter is answered by the server; only a plain "newest mail" listing uses the tail of the folder. */
+function hasFilters(opts: SearchOptions): boolean {
+  return Boolean(opts.text || opts.from || opts.to || opts.subject || opts.since || opts.before || opts.unread_only || opts.before_uid);
 }
 
-function matchesLocal(s: MessageSummary, opts: SearchOptions, since?: Date): boolean {
-  if (opts.unread_only && !s.unread) return false;
-  if (since && s.date && new Date(s.date).getTime() < since.getTime()) return false;
-  return true;
+function pickLimit(limit: number | undefined, fallback: number): number {
+  return Math.min(Math.max(limit ?? fallback, 1), 50);
 }
 
-function pickLimit(opts: SearchOptions): number {
-  return Math.min(Math.max(opts.limit ?? 20, 1), 50);
+const newestFirst = (messages: MessageSummary[]) => messages.sort((a, b) => b.uid - a.uid);
+
+async function summarizeAll(fetched: FetchedMessage[], folder: string, domain: string): Promise<MessageSummary[]> {
+  const all = await Promise.all(fetched.map((m) => summarize(m, folder, domain)));
+  return newestFirst(all.filter((s): s is MessageSummary => s !== null));
 }
 
-function initialWindow(limit: number): number {
-  return Math.min(TAIL_WINDOW_MAX, Math.max(TAIL_WINDOW_MIN, limit * 3));
+interface UnreadCount {
+  count: number;
+  exact: boolean;
 }
 
-async function summariesFromFetch(
-  fetched: FetchedMessage[],
-  folder: string,
-  domain: string,
-): Promise<MessageSummary[]> {
-  const ordered = [...fetched].sort((a, b) => b.uid - a.uid);
-  const out: MessageSummary[] = [];
-  for (const f of ordered) {
-    const s = await summarize(f, folder, domain);
-    if (s) out.push(s);
+/** What the unread UIDs say about unread mail that passes the domain filter. */
+function countUnread(unseen: number[], messages: MessageSummary[], complete: boolean, domain: string): UnreadCount {
+  if (!domain) return { count: unseen.length, exact: true };
+  const count = messages.filter((m) => m.unread).length;
+  // Unread mail older than the messages examined may or may not pass the filter.
+  const oldest = messages.at(-1)?.uid ?? Infinity;
+  return { count, exact: complete || unseen.every((uid) => uid >= oldest) };
+}
+
+interface ListOptions {
+  limit: number;
+  fresh?: boolean;
+  withUnread?: boolean;
+}
+
+const enough = (index: FolderIndex, limit: number) => index.complete || index.messages.length >= limit;
+
+/** The newest messages of a folder, from the cache, a small update to it, or the tail of the folder. */
+async function listNewest(cfg: MailConfig, open: OpenMailbox, folder: string, opts: ListOptions): Promise<FolderIndex> {
+  const key = cacheKey(cfg, "idx", folder);
+  const cached = (await cfg.cache?.get<FolderIndex>(key)) ?? null;
+  if (
+    cached && !opts.fresh && enough(cached, opts.limit) && (!opts.withUnread || cached.unread) &&
+    Date.now() - cached.cachedAt < FOLDER_FRESH_MS
+  ) {
+    return cached;
   }
-  return out;
-}
 
-function mergeSummaries(existing: MessageSummary[], incoming: MessageSummary[]): MessageSummary[] {
-  const byUid = new Map<number, MessageSummary>();
-  for (const m of existing) byUid.set(m.uid, m);
-  for (const m of incoming) byUid.set(m.uid, m);
-  return [...byUid.values()].sort((a, b) => b.uid - a.uid);
-}
-
-async function cacheFolder(
-  cfg: MailConfig,
-  folder: string,
-  status: MailboxStatus,
-  messages: MessageSummary[],
-  complete: boolean,
-) {
-  if (!cfg.cache) return;
-  const lastUid = status.uidnext > 1 ? status.uidnext - 1 : messages.reduce((n, m) => Math.max(n, m.uid), 0);
-  await cfg.cache.putFolder(accountKey(cfg), folder, {
-    uidvalidity: status.uidvalidity,
-    uidnext: status.uidnext,
-    lastUid,
-    exists: status.exists,
-    cachedAt: Date.now(),
-    messages,
-    complete,
-  });
-}
-
-function filterCached(messages: MessageSummary[], opts: SearchOptions, since: Date | undefined, limit: number) {
-  const filtered = messages.filter((m) => matchesLocal(m, opts, since));
-  return filtered.slice(0, limit);
-}
-
-async function readCachedFolder(
-  cfg: MailConfig,
-  folder: string,
-  opts: SearchOptions,
-  since: Date | undefined,
-  limit: number,
-): Promise<FolderSearchResult | null> {
-  if (!cfg.cache || opts.fresh) return null;
-  const meta = await cfg.cache.getFolderMeta(accountKey(cfg), folder);
-  if (!meta) return null;
-  const index = await cfg.cache.getFolder(accountKey(cfg), folder, meta.uidvalidity);
-  if (!index) return null;
-  if (Date.now() - index.cachedAt > FOLDER_TTL_SEC * 1000) return null;
-  const picked = filterCached(index.messages, opts, since, limit);
-  if (picked.length < limit && !index.complete) return null;
-  return {
-    folder,
-    total_matches: index.complete ? index.messages.filter((m) => matchesLocal(m, opts, since)).length : index.messages.length,
-    total_matches_exact: index.complete,
-    returned: picked.length,
-    messages: picked,
-    exists: index.exists,
-    unread: picked.filter((m) => m.unread).length,
-  };
-}
-
-async function tailWindowSearch(
-  cfg: MailConfig,
-  c: ImapClient,
-  folder: string,
-  opts: SearchOptions,
-  since: Date | undefined,
-  limit: number,
-): Promise<FolderSearchResult> {
+  const c = await open();
   const status = await c.examine(folder);
-  if (cfg.cache && !opts.fresh) {
-    const cached = await cfg.cache.getFolder(accountKey(cfg), folder, status.uidvalidity);
-    if (cached && cached.uidvalidity === status.uidvalidity) {
-      if (cached.uidnext === status.uidnext) {
-        const picked = filterCached(cached.messages, opts, since, limit);
-        if (picked.length >= limit || cached.complete) {
-          await cacheFolder(cfg, folder, status, cached.messages, cached.complete);
-          return {
-            folder,
-            total_matches: cached.complete
-              ? cached.messages.filter((m) => matchesLocal(m, opts, since)).length
-              : cached.messages.length,
-            total_matches_exact: cached.complete,
-            returned: picked.length,
-            messages: picked,
-            exists: status.exists,
-            unread: picked.filter((m) => m.unread).length,
-          };
-        }
-      } else if (status.uidnext > cached.uidnext && cached.lastUid > 0) {
-        const delta = await c.fetchHeadersByUidRange(cached.lastUid + 1, "*");
-        const incoming = await summariesFromFetch(delta, folder, cfg.domain);
-        const merged = mergeSummaries(cached.messages, incoming);
-        const complete = cached.complete;
-        await cacheFolder(cfg, folder, status, merged, complete);
-        const picked = filterCached(merged, opts, since, limit);
-        if (picked.length >= limit || complete) {
-          return {
-            folder,
-            total_matches: complete ? merged.filter((m) => matchesLocal(m, opts, since)).length : merged.length,
-            total_matches_exact: complete,
-            returned: picked.length,
-            messages: picked,
-            exists: status.exists,
-            unread: picked.filter((m) => m.unread).length,
-          };
-        }
-      }
-    }
+  const usable =
+    cached && !opts.fresh && enough(cached, opts.limit) && status.uidvalidity > 0 && status.uidnext > 0 &&
+    cached.uidvalidity === status.uidvalidity && status.uidnext >= cached.uidnext &&
+    status.uidnext - cached.uidnext <= MAX_TAIL_SCAN;
+  const updated = usable ? await updateIndex(cfg, c, folder, status, cached, opts) : null;
+  const index = updated ?? (await scanTail(cfg, c, folder, status, opts));
+
+  if (cfg.cache && status.uidvalidity > 0 && status.uidnext > 0) {
+    const unchanged = cached && JSON.stringify({ ...cached, cachedAt: 0 }) === JSON.stringify({ ...index, cachedAt: 0 });
+    await cfg.cache.put(key, index, FOLDER_TTL_SEC, !unchanged);
   }
+  return index;
+}
 
-  if (status.exists === 0) {
-    await cacheFolder(cfg, folder, status, [], true);
-    return { folder, total_matches: 0, total_matches_exact: true, returned: 0, messages: [], exists: 0, unread: 0 };
-  }
+/** Bring a cached index up to date: read flags, deletions and new mail, in one round-trip. */
+async function updateIndex(
+  cfg: MailConfig, c: ImapClient, folder: string, status: MailboxStatus, cached: FolderIndex, opts: ListOptions,
+): Promise<FolderIndex | null> {
+  const newFrom = status.uidnext > cached.uidnext ? cached.uidnext : null;
+  const { flags, added, unseen } = await c.refresh(cached.messages.map((m) => m.uid), newFrom, !!opts.withUnread);
+  const current = new Map(flags.map((f) => [f.uid, f]));
+  const kept = cached.messages
+    .filter((m) => current.has(m.uid))
+    .map((m) => ({ ...m, unread: isUnread(current.get(m.uid)!) }));
+  const incoming = (await summarizeAll(added, folder, cfg.domain)).filter((m) => m.uid < status.uidnext);
+  const index = makeIndex(status, [...incoming, ...kept], cached.complete, unseen, cfg.domain);
+  return enough(index, opts.limit) ? index : null;
+}
 
-  let window = initialWindow(limit);
-  let seqEnd = status.exists;
-  const collected: MessageSummary[] = [];
-  const indexed: MessageSummary[] = [];
-  const seen = new Set<number>();
-  let scannedAll = false;
-
-  while (seqEnd >= 1 && collected.length < limit) {
-    const seqStart = Math.max(1, seqEnd - window + 1);
-    const fetched = await c.fetchHeadersBySeq(seqStart, seqEnd);
-    const summaries = await summariesFromFetch(fetched, folder, cfg.domain);
-    for (const s of summaries) {
-      if (seen.has(s.uid)) continue;
-      seen.add(s.uid);
-      indexed.push(s);
-      if (matchesLocal(s, opts, since)) collected.push(s);
-      if (collected.length >= limit) break;
-    }
-    if (seqStart === 1) {
-      scannedAll = true;
-      break;
-    }
-    seqEnd = seqStart - 1;
+/** Read headers from the end of the folder, and ask the server to search only if recent mail rarely matches. */
+async function scanTail(
+  cfg: MailConfig, c: ImapClient, folder: string, status: MailboxStatus, opts: ListOptions,
+): Promise<FolderIndex> {
+  const messages = new Map<number, MessageSummary>();
+  let unseen: number[] | undefined = opts.withUnread ? [] : undefined;
+  let end = status.exists;
+  let scanned = 0;
+  let oldestUid = Infinity;
+  let window = cfg.domain ? Math.min(100, Math.max(50, opts.limit * 3)) : opts.limit;
+  while (end > 0 && messages.size < opts.limit && scanned < MAX_TAIL_SCAN) {
+    const start = Math.max(1, end - window + 1);
+    const got = await c.fetchWindow(start, end, !!opts.withUnread && scanned === 0);
+    if (got.unseen) unseen = got.unseen;
+    for (const m of got.messages) oldestUid = Math.min(oldestUid, m.uid);
+    for (const s of await summarizeAll(got.messages, folder, cfg.domain)) messages.set(s.uid, s);
+    scanned += end - start + 1;
+    end = start - 1;
     window = Math.min(window * 2, 200);
   }
+  let complete = end === 0;
+  if (!complete && messages.size < opts.limit && Number.isFinite(oldestUid)) {
+    const older = oldestUid > 1 ? await c.search(["UID", `1:${oldestUid - 1}`, ...domainCriteria(cfg.domain)]) : [];
+    const pick = older.slice(-(opts.limit - messages.size) * 2);
+    for (const s of await summarizeAll(await c.fetchHeaders(pick), folder, cfg.domain)) messages.set(s.uid, s);
+    complete = pick.length === older.length;
+  }
+  return makeIndex(status, newestFirst([...messages.values()]), complete, unseen, cfg.domain);
+}
 
-  await cacheFolder(cfg, folder, status, mergeSummaries([], indexed), scannedAll);
-
-  const messages = collected.slice(0, limit);
+function makeIndex(
+  status: MailboxStatus, messages: MessageSummary[], complete: boolean, unseen: number[] | undefined, domain: string,
+): FolderIndex {
   return {
-    folder,
-    total_matches: scannedAll ? collected.length : Math.max(collected.length, messages.length),
-    total_matches_exact: scannedAll,
-    returned: messages.length,
-    messages,
+    uidvalidity: status.uidvalidity,
+    uidnext: status.uidnext,
     exists: status.exists,
-    unread: messages.filter((m) => m.unread).length,
+    cachedAt: Date.now(),
+    messages: messages.slice(0, MAX_INDEXED),
+    complete: complete && messages.length <= MAX_INDEXED,
+    ...(unseen ? { unread: countUnread(unseen, messages, complete, domain) } : {}),
   };
 }
 
-async function deepSearch(
-  cfg: MailConfig,
-  c: ImapClient,
-  folder: string,
-  opts: SearchOptions,
-  limit: number,
-): Promise<FolderSearchResult> {
+export interface FolderSearchResult {
+  folder: string;
+  total_matches: number;
+  /** Present when there are at least total_matches, but counting them all would need a full search. */
+  total_is_minimum?: true;
+  returned: number;
+  messages: MessageSummary[];
+  /** Pass as before_uid to get the next page of older mail. */
+  next_before_uid?: number;
+}
+
+async function searchServer(cfg: MailConfig, open: OpenMailbox, folder: string, opts: SearchOptions, limit: number): Promise<FolderSearchResult> {
   const criteria: Arg[] = [];
+  if (opts.before_uid === 1) return { folder, total_matches: 0, returned: 0, messages: [] };
+  if (opts.before_uid) criteria.push("UID", `1:${opts.before_uid - 1}`);
   if (opts.since) criteria.push("SINCE", imapDate(parseDay(opts.since, "since")));
   if (opts.before) criteria.push("BEFORE", imapDate(parseDay(opts.before, "before")));
+  if (opts.unread_only) criteria.push("UNSEEN");
   if (opts.from) criteria.push("FROM", { str: opts.from });
   if (opts.to) criteria.push("TO", { str: opts.to });
   if (opts.subject) criteria.push("SUBJECT", { str: opts.subject });
   if (opts.text) criteria.push("TEXT", { str: opts.text });
-  if (opts.unread_only) criteria.push("UNSEEN");
   criteria.push(...domainCriteria(cfg.domain));
   if (!criteria.length) criteria.push("ALL");
 
+  const c = await open();
   await c.examine(folder);
   const uids = await c.search(criteria);
-  const total = uids.length;
-  // Newest first: highest UIDs. Fetch a few extra in case the header check drops some.
-  const pick = uids.slice(-Math.min(limit * 2, 100)).reverse();
-  const fetched = await c.fetchHeaders(pick);
-  const byUid = new Map(fetched.map((f) => [f.uid, f]));
-  const results: MessageSummary[] = [];
-  for (const uid of pick) {
-    const f = byUid.get(uid);
-    if (!f) continue;
-    const s = await summarize(f, folder, cfg.domain);
-    if (s) results.push(s);
-    if (results.length >= limit) break;
-  }
-  return { folder, total_matches: total, total_matches_exact: true, returned: results.length, messages: results };
+  // Fetch a few extra in case the header check drops some.
+  const pick = uids.slice(-Math.min(limit * 2, 100));
+  const messages = (await summarizeAll(await c.fetchHeaders(pick), folder, cfg.domain)).slice(0, limit);
+  const last = messages.at(-1)?.uid;
+  return {
+    folder,
+    total_matches: uids.length,
+    returned: messages.length,
+    messages,
+    ...(last !== undefined && uids[0] < last ? { next_before_uid: last } : {}),
+  };
 }
 
-async function searchFolderInSession(
-  cfg: MailConfig,
-  c: ImapClient,
-  folder: string,
-  opts: SearchOptions,
-): Promise<FolderSearchResult> {
-  const limit = pickLimit(opts);
-  const since = opts.since ? parseDay(opts.since, "since") : undefined;
-  if (needsDeepSearch(opts)) return deepSearch(cfg, c, folder, opts, limit);
-  return tailWindowSearch(cfg, c, folder, opts, since, limit);
+async function searchFolder(cfg: MailConfig, open: OpenMailbox, folder: string, opts: SearchOptions, limit: number): Promise<FolderSearchResult> {
+  if (hasFilters(opts) || opts.exact_total) return searchServer(cfg, open, folder, opts, limit);
+  const index = await listNewest(cfg, open, folder, { limit, fresh: opts.fresh });
+  const messages = index.messages.slice(0, limit);
+  const more = !index.complete || index.messages.length > messages.length;
+  const exact = index.complete || !cfg.domain;
+  return {
+    folder,
+    total_matches: index.complete || cfg.domain ? index.messages.length : index.exists,
+    ...(exact ? {} : { total_is_minimum: true as const }),
+    returned: messages.length,
+    messages,
+    ...(more && messages.length ? { next_before_uid: messages.at(-1)!.uid } : {}),
+  };
 }
 
-export async function searchMail(cfg: MailConfig, opts: SearchOptions) {
-  const folders = (opts.folders?.length ? opts.folders : [opts.folder || "INBOX"]).map((f) => f.trim()).filter(Boolean);
-  const unique = [...new Set(folders)];
-  const limit = pickLimit(opts);
-  const since = opts.since ? parseDay(opts.since, "since") : undefined;
+const cleanFolders = (folders: string[] | undefined) => [...new Set((folders ?? []).map((f) => f.trim()).filter(Boolean))];
 
-  if (!needsDeepSearch(opts) && unique.length === 1) {
-    const hit = await readCachedFolder(cfg, unique[0], opts, since, limit);
-    if (hit) {
-      return { folder: hit.folder, total_matches: hit.total_matches, returned: hit.returned, messages: hit.messages };
-    }
-  }
-
-  return withMailbox(cfg, async (c) => {
-    if (unique.length === 1) {
-      const r = await searchFolderInSession(cfg, c, unique[0], opts);
-      return { folder: r.folder, total_matches: r.total_matches, returned: r.returned, messages: r.messages };
-    }
+export async function searchMail(cfg: MailConfig, opts: SearchOptions): Promise<Omit<FolderSearchResult, "folder"> & { folder?: string; folders?: Omit<FolderSearchResult, "messages">[] }> {
+  const limit = pickLimit(opts.limit, 20);
+  const folders = cleanFolders(opts.folders);
+  if (folders.length > 1 && opts.before_uid) throw new Error("before_uid belongs to one folder, so use it with folder, not folders");
+  return withMailbox(cfg, async (open) => {
+    if (folders.length < 2) return searchFolder(cfg, open, folders[0] ?? (opts.folder || "INBOX"), opts, limit);
     const results: FolderSearchResult[] = [];
-    for (const folder of unique) {
-      results.push(await searchFolderInSession(cfg, c, folder, opts));
-    }
-    const messages = results.flatMap((r) => r.messages).sort((a, b) => b.uid - a.uid).slice(0, limit);
+    for (const folder of folders) results.push(await searchFolder(cfg, open, folder, opts, limit));
+    // UIDs from different folders can't be compared, so the merged list goes by date.
+    const messages = results
+      .flatMap((r) => r.messages)
+      .sort((a, b) => (Date.parse(b.date ?? "") || 0) - (Date.parse(a.date ?? "") || 0))
+      .slice(0, limit);
     return {
-      folders: results.map((r) => ({
-        folder: r.folder,
-        total_matches: r.total_matches,
-        returned: r.returned,
-        messages: r.messages,
-      })),
+      folders: results.map(({ messages: _, ...r }) => r),
       total_matches: results.reduce((n, r) => n + r.total_matches, 0),
+      ...(results.some((r) => r.total_is_minimum) ? { total_is_minimum: true as const } : {}),
       returned: messages.length,
       messages,
     };
@@ -491,26 +454,21 @@ export interface ReadOptions {
   fresh?: boolean;
 }
 
-async function parseRawMessage(
-  cfg: MailConfig,
-  uid: number,
-  folder: string,
-  m: FetchedMessage,
-  opts: ReadOptions,
-) {
-  if (!m.body) throw new Error(`No message with id ${uid} in ${folder}`);
-  const email = await PostalMime.parse(m.body);
+const listedAttachments = (email: Email) => (email.attachments ?? []).filter((a) => a.disposition !== "inline" || a.filename);
+
+function assertInDomain(email: Email, uid: number, domain: string) {
   const addrs = [...addrList(email.from as Addr), ...addrList(email.to as Addr[]), ...addrList(email.cc as Addr[])];
-  if (!inDomain(addrs, cfg.domain)) {
-    throw new Error(`Message ${uid} isn't to or from ${cfg.domain}, so this connector won't show it`);
-  }
-  let body = email.text?.trim() || (email.html ? htmlToText(email.html) : "");
-  const truncatedBody = body.length > MAX_BODY_CHARS;
-  if (truncatedBody) body = body.slice(0, MAX_BODY_CHARS);
+  if (!inDomain(addrs, domain)) throw new Error(`Message ${uid} isn't to or from ${domain}, so this connector won't show it`);
+}
+
+async function parseMessage(cfg: MailConfig, folder: string, m: FetchedMessage) {
+  const email = await PostalMime.parse(m.body!);
+  assertInDomain(email, m.uid, cfg.domain);
+  const body = email.text?.trim() || (email.html ? htmlToText(email.html) : "");
   return {
-    uid,
+    uid: m.uid,
     folder,
-    date: email.date ? new Date(email.date).toISOString() : m.internalDate ?? null,
+    date: isoDate(email.date) ?? m.internalDate ?? null,
     from: fmtAddrs(email.from as Addr),
     to: fmtAddrs(email.to as Addr[]),
     cc: fmtAddrs(email.cc as Addr[]) || undefined,
@@ -518,46 +476,179 @@ async function parseRawMessage(
     subject: email.subject ?? "(no subject)",
     message_id: email.messageId,
     in_reply_to: email.inReplyTo,
-    references: email.references,
-    unread: !m.flags.some((f) => f.toLowerCase() === "\\seen"),
-    attachments: (email.attachments ?? [])
-      .filter((a) => a.disposition !== "inline" || a.filename)
-      .map((a) => ({
-        name: a.filename ?? "(unnamed)",
-        type: a.mimeType,
-        size_kb: Math.max(1, Math.round(byteSize(a.content as unknown) / 1024)),
-      })),
-    body,
-    ...(opts.delivery_headers ? { delivery_headers: deliveryHeaders(email.headers as { key: string; value: string }[]) } : {}),
-    ...(truncatedBody ? { body_truncated: true } : {}),
+    unread: isUnread(m),
+    attachments: listedAttachments(email).map((a) => ({
+      name: a.filename ?? "(unnamed)",
+      type: a.mimeType,
+      size_kb: Math.max(1, Math.round(byteSize(a.content as unknown) / 1024)),
+    })),
+    body: body.slice(0, MAX_BODY_CHARS),
+    ...(body.length > MAX_BODY_CHARS ? { body_truncated: true } : {}),
     ...(m.size && m.size > MAX_RAW_BYTES ? { message_truncated: true } : {}),
+    references: email.references,
+    delivery_headers: deliveryHeaders(email.headers as { key: string; value: string }[]),
   };
 }
 
-export async function readMessage(cfg: MailConfig, uid: number, folder = "INBOX", opts: ReadOptions = {}) {
-  const variant = opts.delivery_headers ? "delivery" : "plain";
-  if (cfg.cache && !opts.fresh) {
-    const meta = await cfg.cache.getFolderMeta(accountKey(cfg), folder);
-    if (meta) {
-      const hit = await cfg.cache.getMessage(accountKey(cfg), folder, meta.uidvalidity, uid, variant);
-      if (hit) return hit as Awaited<ReturnType<typeof parseRawMessage>>;
+type ParsedMessage = Awaited<ReturnType<typeof parseMessage>>;
+
+/** Read messages from one folder, using the cache where possible. Errors are per message. */
+async function loadMessages(
+  cfg: MailConfig, open: OpenMailbox, folder: string, uids: number[], fresh: boolean | undefined,
+): Promise<Map<number, ParsedMessage | Error>> {
+  const out = new Map<number, ParsedMessage | Error>();
+  const key = (uid: number) => `${cacheKey(cfg, "msg", folder)}:${uid}`;
+  if (cfg.cache && !fresh) {
+    const [index, ...hits] = await Promise.all([
+      cfg.cache.get<FolderIndex>(cacheKey(cfg, "idx", folder)),
+      ...uids.map((uid) => cfg.cache!.get<CachedMessage<ParsedMessage>>(key(uid))),
+    ]);
+    uids.forEach((uid, i) => {
+      const hit = hits[i];
+      if (!hit || Date.now() - hit.cachedAt > MESSAGE_TTL_SEC * 1000) return;
+      if (index && index.uidvalidity !== hit.uidvalidity) return;
+      // The body never changes, but the read flag does: prefer the newer listing's.
+      const listed = index && index.cachedAt > hit.cachedAt ? index.messages.find((m) => m.uid === uid) : undefined;
+      out.set(uid, listed ? { ...hit.value, unread: listed.unread } : hit.value);
+    });
+  }
+  const missing = uids.filter((uid) => !out.has(uid));
+  if (!missing.length) return out;
+
+  const c = await open();
+  const status = await c.examine(folder);
+  // A few at a time keeps memory bounded when messages carry large attachments.
+  for (let i = 0; i < missing.length; i += 4) {
+    const batch = missing.slice(i, i + 4);
+    const fetched = new Map((await c.fetchRawMany(batch, MAX_RAW_BYTES)).map((m) => [m.uid, m]));
+    for (const uid of batch) {
+      const m = fetched.get(uid);
+      if (!m?.body) {
+        out.set(uid, new Error(`No message with id ${uid} in ${folder}`));
+        continue;
+      }
+      try {
+        const value = await parseMessage(cfg, folder, m);
+        out.set(uid, value);
+        if (cfg.cache && status.uidvalidity > 0) {
+          const entry: CachedMessage<ParsedMessage> = { uidvalidity: status.uidvalidity, cachedAt: Date.now(), value };
+          // Only single reads go to KV: a batch would use up its daily writes.
+          await cfg.cache.put(key(uid), entry, MESSAGE_TTL_SEC, uids.length === 1);
+        }
+      } catch (e) {
+        out.set(uid, e instanceof Error ? e : new Error(`Message ${uid} can't be read`));
+      }
     }
   }
-  return withMailbox(cfg, async (c) => {
-    const status = await c.examine(folder);
-    if (cfg.cache && !opts.fresh) {
-      const hit = await cfg.cache.getMessage(accountKey(cfg), folder, status.uidvalidity, uid, variant);
-      if (hit) return hit as Awaited<ReturnType<typeof parseRawMessage>>;
+  return out;
+}
+
+function present({ references: _, delivery_headers, ...m }: ParsedMessage, opts: { delivery_headers?: boolean; max_chars?: number } = {}) {
+  const cut = opts.max_chars !== undefined && m.body.length > opts.max_chars;
+  return {
+    ...m,
+    ...(cut ? { body: m.body.slice(0, opts.max_chars), body_truncated: true } : {}),
+    ...(opts.delivery_headers ? { delivery_headers } : {}),
+  };
+}
+
+async function loadOne(cfg: MailConfig, uid: number, folder: string, fresh?: boolean): Promise<ParsedMessage> {
+  const m = (await withMailbox(cfg, (open) => loadMessages(cfg, open, folder, [uid], fresh))).get(uid)!;
+  if (m instanceof Error) throw m;
+  return m;
+}
+
+export async function readMessage(cfg: MailConfig, uid: number, folder = "INBOX", opts: ReadOptions = {}) {
+  return present(await loadOne(cfg, uid, folder, opts.fresh), opts);
+}
+
+export interface BatchOptions {
+  max_chars?: number;
+  fresh?: boolean;
+}
+
+/** Read several messages from one folder in one sign-in. One unreadable message doesn't fail the rest. */
+export async function readMessages(cfg: MailConfig, uids: number[], folder = "INBOX", opts: BatchOptions = {}) {
+  const wanted = [...new Set(uids)].slice(0, 20);
+  const loaded = await withMailbox(cfg, (open) => loadMessages(cfg, open, folder, wanted, opts.fresh));
+  return {
+    folder,
+    messages: wanted.map((uid) => {
+      const m = loaded.get(uid)!;
+      return m instanceof Error ? { uid, error: m.message } : present(m, { max_chars: opts.max_chars ?? 4000 });
+    }),
+  };
+}
+
+/** The whole conversation a message belongs to, oldest first, including your own replies from Sent. */
+export async function readThread(cfg: MailConfig, uid: number, folder = "INBOX", opts: BatchOptions & { limit?: number } = {}) {
+  const limit = pickLimit(opts.limit, 20);
+  return withMailbox(cfg, async (open) => {
+    const start = (await loadMessages(cfg, open, folder, [uid], opts.fresh)).get(uid)!;
+    if (start instanceof Error) throw start;
+    const root = [...splitMessageIds(start.references), ...splitMessageIds(start.in_reply_to), ...splitMessageIds(start.message_id)][0];
+    const found: ParsedMessage[] = [start];
+    const searched = [folder];
+    if (root) {
+      const all = await folderList(cfg, open, opts.fresh);
+      const sent = all.find((f) => hasFlag(f, "\\sent"))?.name ?? all.find((f) => f.name === cfg.send?.sentFolder)?.name;
+      searched.splice(0, 1, ...cleanFolders([folder, "INBOX", sent ?? ""]));
+      const id = { str: root };
+      for (const name of searched) {
+        const c = await open();
+        await c.examine(name);
+        const uids = await c.search(["OR", "HEADER", "MESSAGE-ID", id, "OR", "HEADER", "REFERENCES", id, "HEADER", "IN-REPLY-TO", id]);
+        for (const m of (await loadMessages(cfg, open, name, uids.slice(-limit), opts.fresh)).values()) {
+          // Messages outside the domain filter come back as errors and stay hidden.
+          if (!(m instanceof Error)) found.push(m);
+        }
+      }
     }
-    const m = await c.fetchRaw(uid, MAX_RAW_BYTES);
-    if (!m || !m.body) throw new Error(`No message with id ${uid} in ${folder}`);
-    const parsed = await parseRawMessage(cfg, uid, folder, m, opts);
-    if (cfg.cache) {
-      await cfg.cache.putFolderMeta(accountKey(cfg), folder, status.uidvalidity, status.uidnext);
-      await cfg.cache.putMessage(accountKey(cfg), folder, status.uidvalidity, uid, variant, parsed);
-    }
-    return parsed;
+    const unique = [...new Map(found.map((m) => [m.message_id ?? `${m.folder}:${m.uid}`, m])).values()]
+      .sort((a, b) => (Date.parse(a.date ?? "") || 0) - (Date.parse(b.date ?? "") || 0));
+    const messages = unique.slice(-limit).map((m) => present(m, { max_chars: opts.max_chars ?? 4000 }));
+    return { subject: start.subject, folders_searched: searched, returned: messages.length, messages };
   });
+}
+
+const TEXT_ATTACHMENT = /^(text\/.*|application\/(json|xml|csv|ics|x-yaml|yaml|x-ndjson)|message\/.*|.*\+(json|xml))$/i;
+const IMAGE_ATTACHMENT = /^image\/(png|jpeg|gif|webp)$/i;
+const MAX_ATTACHMENT_RAW = 10 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 1024 * 1024;
+const MAX_ATTACHMENT_CHARS = 50_000;
+
+function toBase64(bytes: Uint8Array): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+/** The contents of a text or image attachment. `index` counts from 1 in read_message's attachment list. */
+export async function readAttachment(cfg: MailConfig, uid: number, folder: string, index: number) {
+  const m = await withMailbox(cfg, async (open) => {
+    const c = await open();
+    await c.examine(folder);
+    return c.fetchRaw(uid, MAX_ATTACHMENT_RAW);
+  });
+  if (!m?.body) throw new Error(`No message with id ${uid} in ${folder}`);
+  const email = await PostalMime.parse(m.body);
+  assertInDomain(email, uid, cfg.domain);
+  if (m.size && m.size > MAX_ATTACHMENT_RAW) throw new Error("This message is over 10 MB, too large to open attachments from here");
+  const list = listedAttachments(email);
+  const a = list[index - 1];
+  if (!a) throw new Error(`Message ${uid} has ${list.length} attachment(s), so there is no number ${index}`);
+  const raw = a.content as unknown;
+  const bytes = typeof raw === "string" ? new TextEncoder().encode(raw) : new Uint8Array(raw as ArrayBuffer);
+  const info = { uid, folder, name: a.filename ?? "(unnamed)", type: a.mimeType, size_kb: Math.max(1, Math.round(bytes.length / 1024)) };
+  if (TEXT_ATTACHMENT.test(a.mimeType)) {
+    const text = new TextDecoder().decode(bytes);
+    return { info: { ...info, ...(text.length > MAX_ATTACHMENT_CHARS ? { truncated: true } : {}), text: text.slice(0, MAX_ATTACHMENT_CHARS) } };
+  }
+  if (IMAGE_ATTACHMENT.test(a.mimeType)) {
+    if (bytes.length > MAX_IMAGE_BYTES) throw new Error(`${info.name} is ${info.size_kb} KB; images over 1 MB can't be shown here`);
+    return { info, image: { data: toBase64(bytes), mimeType: a.mimeType.toLowerCase() } };
+  }
+  throw new Error(`${info.name} is ${a.mimeType}. Only text and image attachments can be opened here`);
 }
 
 export interface CheckInboxOptions {
@@ -567,66 +658,49 @@ export interface CheckInboxOptions {
   fresh?: boolean;
 }
 
-function pickSpamFolder(names: string[]): string | undefined {
-  const lower = names.map((n) => n.toLowerCase());
-  for (const candidate of SPAM_FOLDERS) {
-    const i = lower.indexOf(candidate.toLowerCase());
-    if (i >= 0) return names[i];
-  }
-  return names.find((n) => /junk|spam|bulk/i.test(n));
+const hasFlag = (f: { flags: string[] }, flag: string) => f.flags.some((x) => x.toLowerCase() === flag);
+
+async function folderList(cfg: MailConfig, open: OpenMailbox, fresh?: boolean) {
+  const key = cacheKey(cfg, "folders");
+  const cached = fresh ? null : await cfg.cache?.get<{ name: string; flags: string[] }[]>(key);
+  if (cached) return cached;
+  const folders = await (await open()).listFolders();
+  await cfg.cache?.put(key, folders, FOLDER_NAMES_TTL_SEC);
+  return folders;
 }
 
-/** Check INBOX and Junk (or the provider's spam folder) in one IMAP session. */
+/** Check INBOX and the junk folder in one sign-in. */
 export async function checkInbox(cfg: MailConfig, opts: CheckInboxOptions = {}) {
-  const limit = Math.min(Math.max(opts.limit ?? 15, 1), 50);
-  const searchOpts: SearchOptions = { limit, unread_only: opts.unread_only, fresh: opts.fresh };
-
-  if (!opts.fresh && cfg.cache && !opts.folders) {
-    const inboxHit = await readCachedFolder(cfg, "INBOX", searchOpts, undefined, limit);
-    let junkHit: FolderSearchResult | null = null;
-    for (const name of SPAM_FOLDERS) {
-      junkHit = await readCachedFolder(cfg, name, searchOpts, undefined, limit);
-      if (junkHit) break;
-    }
-    if (inboxHit && junkHit) {
-      return {
-        folders: [inboxHit, junkHit].map((r) => ({
-          folder: r.folder,
-          exists: r.exists ?? 0,
-          unread: r.unread ?? r.messages.filter((m) => m.unread).length,
-          returned: r.returned,
-          messages: r.messages,
-        })),
-      };
-    }
-  }
-
-  return withMailbox(cfg, async (c) => {
-    let folders = opts.folders?.map((f) => f.trim()).filter(Boolean);
-    if (!folders?.length) {
-      folders = ["INBOX"];
-      try {
-        const listed = await c.listFolders();
-        const spam = pickSpamFolder(listed.map((f) => f.name));
-        if (spam && spam.toUpperCase() !== "INBOX") folders.push(spam);
-      } catch {
-        folders.push("Junk");
-      }
+  const limit = pickLimit(opts.limit, 15);
+  const asked = cleanFolders(opts.folders);
+  return withMailbox(cfg, async (open) => {
+    let folders = asked;
+    if (!folders.length) {
+      const all = await folderList(cfg, open, opts.fresh);
+      const junk = all.find((f) => hasFlag(f, "\\junk")) ?? all.find((f) => JUNK_NAME.test(f.name));
+      folders = junk ? ["INBOX", junk.name] : ["INBOX"];
     }
     const results = [];
     for (const folder of folders) {
       try {
-        const r = await searchFolderInSession(cfg, c, folder, searchOpts);
+        if (opts.unread_only) {
+          const r = await searchServer(cfg, open, folder, { unread_only: true }, limit);
+          results.push({ folder, unread: r.total_matches, returned: r.returned, messages: r.messages });
+          continue;
+        }
+        const index = await listNewest(cfg, open, folder, { limit, fresh: opts.fresh, withUnread: true });
+        const messages = index.messages.slice(0, limit);
         results.push({
-          folder: r.folder,
-          exists: r.exists ?? 0,
-          unread: r.unread ?? r.messages.filter((m) => m.unread).length,
-          returned: r.returned,
-          messages: r.messages,
+          folder,
+          unread: index.unread!.count,
+          ...(index.unread!.exact ? {} : { unread_is_minimum: true }),
+          returned: messages.length,
+          messages,
         });
       } catch (e) {
-        if (opts.folders) throw e;
-        // A missing Junk folder is normal on some providers; skip it.
+        // The junk folder was found automatically; if it has since been renamed, look again next time.
+        if (asked.length || folder === "INBOX" || !(e instanceof ImapError && e.kind === "no")) throw e;
+        await cfg.cache?.drop(cacheKey(cfg, "folders"));
       }
     }
     return { folders: results };
@@ -735,6 +809,7 @@ async function saveSentCopy(cfg: MailConfig, folder: string, raw: string) {
     await client.connect();
     await client.login(cfg.username, cfg.password);
     await client.appendSent(folder, new TextEncoder().encode(raw));
+    await cfg.cache?.drop(cacheKey(cfg, "idx", folder));
   } finally {
     await client.logout();
   }
@@ -742,14 +817,8 @@ async function saveSentCopy(cfg: MailConfig, folder: string, raw: string) {
 
 async function readOriginal(cfg: MailConfig, uid: number, folder: string) {
   try {
-    const msg = await readMessage(cfg, uid, folder);
-    return {
-      messageId: msg.message_id,
-      inReplyTo: msg.in_reply_to,
-      references: msg.references,
-      subject: msg.subject ?? "",
-      from: msg.from,
-    };
+    const m = await loadOne(cfg, uid, folder);
+    return { messageId: m.message_id, inReplyTo: m.in_reply_to, references: m.references, subject: m.subject, from: m.from };
   } catch (e) {
     if (e instanceof Error && /isn't to or from/.test(e.message)) {
       throw new Error(`Message ${uid} isn't to or from ${cfg.domain}, so this connector won't reply to it`);
