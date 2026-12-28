@@ -4,7 +4,7 @@
  */
 import { findRoleFolder, isProtectedFolder, uniqueUids, validateFolderName } from "./folders";
 import { MAX_ORGANIZE, MailConfig, assertUidsVisible, listFolders, loadSpecialFolders, withWriteMailbox } from "./mail";
-import { getThread } from "./threads";
+import { getThreadIndex } from "./threads";
 
 export interface OrganizeTarget {
   uid?: number;
@@ -57,13 +57,19 @@ export async function moveMessages(cfg: MailConfig, target: OrganizeTarget & { d
 }
 
 async function roleMove(cfg: MailConfig, target: OrganizeTarget, role: "archive" | "trash" | "junk", fallback: string) {
+  const folder = validateFolderName(target.folder || "INBOX");
+  const uids = uniqueUids(target.uid, target.uids, MAX_ORGANIZE);
   const dest = await withWriteMailbox(cfg, async (c) => {
     const found = findRoleFolder(await loadSpecialFolders(c), role);
-    if (found) return found;
-    await c.createFolder(fallback);
-    return fallback;
+    const destination = found ?? fallback;
+    if (!found) await c.createFolder(destination);
+    if (folder.toLowerCase() === destination.toLowerCase()) return destination;
+    await c.select(folder);
+    await assertUidsVisible(cfg, c, uids, folder);
+    await c.uidMove(uids, destination);
+    return destination;
   });
-  return moveTo(cfg, target, dest);
+  return { folder, uids, changed: uids.length, destination: dest };
 }
 
 export async function archiveMessages(cfg: MailConfig, target: OrganizeTarget) {
@@ -79,11 +85,18 @@ export async function markSpam(cfg: MailConfig, target: OrganizeTarget) {
 }
 
 async function restoreFrom(cfg: MailConfig, target: OrganizeTarget, role: "trash" | "junk", destFolder?: string) {
-  const source = await withWriteMailbox(cfg, async (c) => {
+  const destination = validateFolderName(destFolder || "INBOX", "destination");
+  return withWriteMailbox(cfg, async (c) => {
     const folders = await loadSpecialFolders(c);
-    return target.folder || findRoleFolder(folders, role) || (role === "trash" ? "Trash" : "Junk");
+    const source = validateFolderName(target.folder || findRoleFolder(folders, role) || (role === "trash" ? "Trash" : "Junk"));
+    const uids = uniqueUids(target.uid, target.uids, MAX_ORGANIZE);
+    if (source.toLowerCase() !== destination.toLowerCase()) {
+      await c.select(source);
+      await assertUidsVisible(cfg, c, uids, source);
+      await c.uidMove(uids, destination);
+    }
+    return { folder: source, uids, changed: uids.length, destination };
   });
-  return moveTo(cfg, { ...target, folder: source }, destFolder || "INBOX");
 }
 
 export async function untrashMessages(cfg: MailConfig, target: OrganizeTarget & { destination?: string }) {
@@ -94,7 +107,7 @@ export async function unmarkSpam(cfg: MailConfig, target: OrganizeTarget & { des
   return restoreFrom(cfg, target, "junk", target.destination);
 }
 
-const SYSTEM_LABELS: Record<string, { add?: "seen" | "unseen" | "flag" | "unflag" | "inbox" | "trash" | "spam" | "archive"; }> = {
+const SYSTEM_LABELS: Record<string, { add?: "seen" | "unseen" | "flag" | "unflag" | "inbox" | "trash" | "spam" | "archive" }> = {
   UNREAD: { add: "unseen" },
   SEEN: { add: "seen" },
   STARRED: { add: "flag" },
@@ -206,7 +219,7 @@ async function applyToThread(
   opts: { thread_id?: string; uid?: number; folder?: string },
   move: (cfg: MailConfig, target: OrganizeTarget) => Promise<unknown>,
 ) {
-  const thread = await getThread(cfg, { ...opts, max_chars: 1 });
+  const thread = await getThreadIndex(cfg, opts);
   const byFolder = new Map<string, number[]>();
   for (const msg of thread.messages) {
     const list = byFolder.get(msg.folder) ?? [];
@@ -217,7 +230,7 @@ async function applyToThread(
   for (const [folder, uids] of byFolder) {
     results.push(await move(cfg, { folder, uids }));
   }
-  return { thread_id: thread.thread_id, message_count: thread.message_count, results };
+  return { thread_id: thread.thread_id, message_count: thread.messages.length, results };
 }
 
 export async function trashThread(cfg: MailConfig, opts: { thread_id?: string; uid?: number; folder?: string }) {

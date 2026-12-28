@@ -2,15 +2,23 @@
  * Reconstruct IMAP threads from Message-ID / In-Reply-To / References,
  * with a normalized-subject fallback when headers are missing.
  */
-import PostalMime from "postal-mime";
 import { splitMessageIds } from "./compose";
 import { validateFolderName, validateUid } from "./folders";
-import { MailConfig, readMessage, withMailbox } from "./mail";
+import {
+  MailConfig,
+  addressesOf,
+  domainCriteria,
+  parseHeaderEmail,
+  readMessagesOnClient,
+  visibleToDomain,
+  withMailbox,
+} from "./mail";
+import { ImapClient } from "./imap";
 
 const MAX_THREADS = 20;
 const MAX_SCAN = 200;
 
-interface HeaderRow {
+export interface HeaderRow {
   uid: number;
   folder: string;
   messageId?: string;
@@ -49,30 +57,27 @@ class UnionFind {
   }
 }
 
-async function scanFolder(cfg: MailConfig, folder: string): Promise<HeaderRow[]> {
-  return withMailbox(cfg, async (c) => {
-    await c.examine(folder);
-    const uids = (await c.search(["ALL"])).slice(-MAX_SCAN);
-    const fetched = await c.fetchHeaders(uids);
-    const rows: HeaderRow[] = [];
-    for (const f of fetched) {
-      if (!f.body) continue;
-      const header = new Uint8Array(f.body.length + 2);
-      header.set(f.body);
-      header.set([13, 10], f.body.length);
-      const email = await PostalMime.parse(header);
-      rows.push({
-        uid: f.uid,
-        folder,
-        messageId: email.messageId,
-        inReplyTo: email.inReplyTo,
-        references: splitMessageIds(email.references),
-        subject: email.subject ?? "",
-        date: email.date ? new Date(email.date).toISOString() : f.internalDate ?? null,
-      });
-    }
-    return rows;
-  });
+async function scanFolder(c: ImapClient, cfg: MailConfig, folder: string): Promise<HeaderRow[]> {
+  await c.examine(folder);
+  const criteria = domainCriteria(cfg.domain);
+  const uids = (await c.search(criteria.length ? criteria : ["ALL"])).slice(-MAX_SCAN);
+  const fetched = await c.fetchHeaders(uids);
+  const rows: HeaderRow[] = [];
+  for (const f of fetched) {
+    if (!f.body) continue;
+    const email = await parseHeaderEmail(f.body);
+    if (!visibleToDomain(addressesOf(email), cfg.domain)) continue;
+    rows.push({
+      uid: f.uid,
+      folder,
+      messageId: email.messageId,
+      inReplyTo: email.inReplyTo,
+      references: splitMessageIds(email.references),
+      subject: email.subject ?? "",
+      date: email.date ? new Date(email.date).toISOString() : f.internalDate ?? null,
+    });
+  }
+  return rows;
 }
 
 function threadKey(row: HeaderRow): string {
@@ -81,11 +86,9 @@ function threadKey(row: HeaderRow): string {
 
 function groupThreads(rows: HeaderRow[]): Map<string, HeaderRow[]> {
   const uf = new UnionFind();
-  const byId = new Map<string, HeaderRow>();
   for (const row of rows) {
     const key = threadKey(row);
     uf.find(key);
-    if (row.messageId) byId.set(normId(row.messageId)!, row);
     for (const ref of [...row.references, ...(row.inReplyTo ? splitMessageIds(row.inReplyTo) : [])]) {
       const id = normId(ref);
       if (id) uf.union(key, id);
@@ -123,15 +126,15 @@ function groupThreads(rows: HeaderRow[]): Map<string, HeaderRow[]> {
   return groups;
 }
 
-async function loadRows(cfg: MailConfig, folder?: string): Promise<HeaderRow[]> {
-  if (folder) return scanFolder(cfg, validateFolderName(folder));
-  const folders = await withMailbox(cfg, (c) => c.listFolders());
+async function loadRows(c: ImapClient, cfg: MailConfig, folder?: string): Promise<HeaderRow[]> {
+  if (folder) return scanFolder(c, cfg, validateFolderName(folder));
+  const folders = await c.listFolders();
   const skip = /trash|junk|spam|deleted/i;
   const rows: HeaderRow[] = [];
   for (const f of folders) {
     if (skip.test(f.name)) continue;
     try {
-      rows.push(...(await scanFolder(cfg, f.name)));
+      rows.push(...(await scanFolder(c, cfg, f.name)));
     } catch {
       /* skip folders that can't be opened */
     }
@@ -154,46 +157,97 @@ function findGroup(groups: Map<string, HeaderRow[]>, threadId: string, uid?: num
   return undefined;
 }
 
+async function assertRequestedVisible(c: ImapClient, cfg: MailConfig, uid: number, folder: string) {
+  await c.examine(folder);
+  const fetched = await c.fetchHeaders([uid]);
+  const m = fetched.find((f) => f.uid === uid);
+  if (!m?.body) throw new Error(`No message with id ${uid} in ${folder}`);
+  const email = await parseHeaderEmail(m.body);
+  if (!visibleToDomain(addressesOf(email), cfg.domain)) {
+    throw new Error(`Message ${uid} isn't to or from ${cfg.domain}, so this connector won't show it`);
+  }
+}
+
+async function hydrateThread(
+  cfg: MailConfig,
+  c: ImapClient,
+  group: HeaderRow[],
+  maxChars: number,
+) {
+  const max = Math.min(Math.max(maxChars, 1), 200000);
+  let used = 0;
+  const messages = [];
+  const skipped: { uid: number; folder: string; error: string }[] = [];
+  const byFolder = new Map<string, number[]>();
+  for (const row of group) {
+    const list = byFolder.get(row.folder) ?? [];
+    list.push(row.uid);
+    byFolder.set(row.folder, list);
+  }
+  const loaded = new Map<string, Awaited<ReturnType<typeof readMessagesOnClient>>["messages"][number]>();
+  for (const [folder, uids] of byFolder) {
+    const batch = await readMessagesOnClient(cfg, c, uids, folder);
+    for (const msg of batch.messages) loaded.set(`${folder}:${msg.uid}`, msg);
+    for (const err of batch.errors ?? []) {
+      if (/isn't to or from /.test(err.error)) continue;
+      skipped.push({ uid: err.uid, folder, error: err.error });
+    }
+  }
+  for (const row of group) {
+    const msg = loaded.get(`${row.folder}:${row.uid}`);
+    if (!msg) continue;
+    const remain = Math.max(0, max - used);
+    let body = msg.body;
+    let truncated = !!msg.body_truncated;
+    if (body.length > remain) {
+      body = body.slice(0, remain);
+      truncated = true;
+    }
+    used += body.length;
+    messages.push({ ...msg, body, ...(truncated ? { body_truncated: true } : {}) });
+  }
+  if (!messages.length) throw new Error("No thread matched that id");
+  const id = normId(messages[0].message_id) ?? threadKey(group[0]);
+  return { thread_id: id, message_count: messages.length, messages, ...(skipped.length ? { skipped } : {}) };
+}
+
+export async function getThreadIndex(
+  cfg: MailConfig,
+  opts: { thread_id?: string; uid?: number; folder?: string },
+) {
+  if (!opts.thread_id && opts.uid === undefined) throw new Error("Pass thread_id, or uid of a message in the thread");
+  if (opts.uid !== undefined) validateUid(opts.uid);
+  return withMailbox(cfg, async (c) => {
+    const folder = opts.folder || "INBOX";
+    if (opts.uid !== undefined) await assertRequestedVisible(c, cfg, opts.uid, folder);
+    const rows = await loadRows(c, cfg, opts.folder && !opts.thread_id ? opts.folder : undefined);
+    const groups = groupThreads(rows);
+    const threadId = opts.thread_id || (opts.uid !== undefined ? `uid:${folder}:${opts.uid}` : "");
+    const group = findGroup(groups, threadId, opts.uid, folder);
+    if (!group?.length) throw new Error("No thread matched that id");
+    return {
+      thread_id: normId(group[0].messageId) ?? threadKey(group[0]),
+      messages: group.map((r) => ({ uid: r.uid, folder: r.folder })),
+    };
+  });
+}
+
 export async function getThread(
   cfg: MailConfig,
   opts: { thread_id?: string; uid?: number; folder?: string; max_chars?: number },
 ) {
   if (!opts.thread_id && opts.uid === undefined) throw new Error("Pass thread_id, or uid of a message in the thread");
   if (opts.uid !== undefined) validateUid(opts.uid);
-  const rows = await loadRows(cfg, opts.folder && !opts.thread_id ? opts.folder : undefined);
-  const groups = groupThreads(rows);
-  const threadId = opts.thread_id || (opts.uid !== undefined ? `uid:${opts.folder || "INBOX"}:${opts.uid}` : "");
-  const group = findGroup(groups, threadId, opts.uid, opts.folder || "INBOX");
-  if (!group?.length) throw new Error("No thread matched that id");
-  const max = Math.min(Math.max(opts.max_chars ?? 50000, 1), 200000);
-  let used = 0;
-  const messages = [];
-  const skipped: { uid: number; folder: string; error: string }[] = [];
-  for (const row of group) {
-    try {
-      const msg = await readMessage(cfg, row.uid, row.folder);
-      const remain = Math.max(0, max - used);
-      let body = msg.body;
-      let truncated = !!msg.body_truncated;
-      if (body.length > remain) {
-        body = body.slice(0, remain);
-        truncated = true;
-      }
-      used += body.length;
-      messages.push({ ...msg, body, ...(truncated ? { body_truncated: true } : {}) });
-    } catch (e) {
-      const error = e instanceof Error ? e.message : "Couldn't read this message";
-      const requested =
-        opts.uid !== undefined && row.uid === opts.uid && row.folder === (opts.folder || "INBOX");
-      if (requested) throw e instanceof Error ? e : new Error(error);
-      // Personal mail can share headers with a business thread. Hide it the same way read_message does.
-      if (/isn't to or from /.test(error)) continue;
-      skipped.push({ uid: row.uid, folder: row.folder, error });
-    }
-  }
-  if (!messages.length) throw new Error("No thread matched that id");
-  const id = normId(messages[0].message_id) ?? threadKey(group[0]);
-  return { thread_id: id, message_count: messages.length, messages, ...(skipped.length ? { skipped } : {}) };
+  return withMailbox(cfg, async (c) => {
+    const folder = opts.folder || "INBOX";
+    if (opts.uid !== undefined) await assertRequestedVisible(c, cfg, opts.uid, folder);
+    const rows = await loadRows(c, cfg, opts.folder && !opts.thread_id ? opts.folder : undefined);
+    const groups = groupThreads(rows);
+    const threadId = opts.thread_id || (opts.uid !== undefined ? `uid:${folder}:${opts.uid}` : "");
+    const group = findGroup(groups, threadId, opts.uid, folder);
+    if (!group?.length) throw new Error("No thread matched that id");
+    return hydrateThread(cfg, c, group, opts.max_chars ?? 50000);
+  });
 }
 
 export async function getThreads(
@@ -211,19 +265,25 @@ export async function getThreads(
   if (!unique.length) throw new Error("Pass at least one thread id");
   const omitted = unique.slice(MAX_THREADS);
   const take = unique.slice(0, MAX_THREADS);
-  const threads = [];
-  const errors: { thread_id: string; error: string }[] = [];
-  for (const id of take) {
-    try {
-      threads.push(await getThread(cfg, { thread_id: id, folder: opts.folder, max_chars: opts.max_chars }));
-    } catch (e) {
-      errors.push({ thread_id: id, error: e instanceof Error ? e.message : "Couldn't read this thread" });
+  return withMailbox(cfg, async (c) => {
+    const rows = await loadRows(c, cfg, opts.folder);
+    const groups = groupThreads(rows);
+    const threads = [];
+    const errors: { thread_id: string; error: string }[] = [];
+    for (const id of take) {
+      try {
+        const group = findGroup(groups, id);
+        if (!group?.length) throw new Error("No thread matched that id");
+        threads.push(await hydrateThread(cfg, c, group, opts.max_chars ?? 50000));
+      } catch (e) {
+        errors.push({ thread_id: id, error: e instanceof Error ? e.message : "Couldn't read this thread" });
+      }
     }
-  }
-  return {
-    returned: threads.length,
-    threads,
-    ...(errors.length ? { errors } : {}),
-    ...(omitted.length ? { omitted_thread_ids: omitted } : {}),
-  };
+    return {
+      returned: threads.length,
+      threads,
+      ...(errors.length ? { errors } : {}),
+      ...(omitted.length ? { omitted_thread_ids: omitted } : {}),
+    };
+  });
 }

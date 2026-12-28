@@ -4,6 +4,7 @@
  * nothing writes to the mailbox.
  */
 import net from "node:net";
+import { decodeMailboxName, encodeMailboxName } from "../src/imap";
 
 export interface FakeMessage {
   uid: number;
@@ -174,11 +175,11 @@ export function startFakeImap(box: FakeMailbox, port = 0): Promise<{ port: numbe
         case "LIST":
           for (const f of Object.keys(box.folders)) {
             const extra = box.folderFlags?.[f] ?? defaultFlags(f);
-            send(`* LIST (\\HasNoChildren${extra.length ? " " + extra.join(" ") : ""}) "/" "${f}"\r\n`);
+            send(`* LIST (\\HasNoChildren${extra.length ? " " + extra.join(" ") : ""}) "/" "${encodeMailboxName(f)}"\r\n`);
           }
           return okDone();
         case "STATUS": {
-          const f = box.folders[args[0].v];
+          const f = box.folders[decodeMailboxName(args[0].v)];
           if (!f) return send(`${tag} NO no such folder\r\n`);
           const unseen = f.filter((m) => !m.flags.includes("\\Seen")).length;
           send(`* STATUS "${args[0].v}" (MESSAGES ${f.length} UNSEEN ${unseen})\r\n`);
@@ -186,10 +187,11 @@ export function startFakeImap(box: FakeMailbox, port = 0): Promise<{ port: numbe
         }
         case "EXAMINE":
         case "SELECT": {
-          const f = box.folders[args[0].v];
+          const name = decodeMailboxName(args[0].v);
+          const f = box.folders[name];
           if (!f) return send(`${tag} NO no such folder\r\n`);
           selected = f;
-          selectedName = args[0].v;
+          selectedName = name;
           send(`* ${f.length} EXISTS\r\n`);
           return send(`${tag} OK [${cmd === "SELECT" ? "READ-WRITE" : "READ-ONLY"}] ${cmd} completed\r\n`);
         }
@@ -269,7 +271,7 @@ export function startFakeImap(box: FakeMailbox, port = 0): Promise<{ port: numbe
         case "UID MOVE": {
           if (!selected || !selectedName) return send(`${tag} BAD no folder\r\n`);
           const set = args[0].v.split(",").map(Number);
-          const dest = box.folders[args[1].v];
+          const dest = box.folders[decodeMailboxName(args[1].v)];
           if (!dest) return send(`${tag} NO [TRYCREATE] no such folder\r\n`);
           const moving = selected.filter((m) => set.includes(m.uid));
           for (const m of moving) {
@@ -297,23 +299,27 @@ export function startFakeImap(box: FakeMailbox, port = 0): Promise<{ port: numbe
           return okDone();
         }
         case "CREATE": {
-          if (box.folders[args[0].v]) return send(`${tag} NO folder exists\r\n`);
-          box.folders[args[0].v] = [];
+          const created = decodeMailboxName(args[0].v);
+          if (box.folders[created]) return send(`${tag} NO folder exists\r\n`);
+          box.folders[created] = [];
           return okDone();
         }
         case "DELETE": {
-          if (!box.folders[args[0].v]) return send(`${tag} NO no such folder\r\n`);
-          delete box.folders[args[0].v];
+          const del = decodeMailboxName(args[0].v);
+          if (!box.folders[del]) return send(`${tag} NO no such folder\r\n`);
+          delete box.folders[del];
           return okDone();
         }
         case "RENAME": {
-          if (!box.folders[args[0].v]) return send(`${tag} NO no such folder\r\n`);
-          box.folders[args[1].v] = box.folders[args[0].v];
-          delete box.folders[args[0].v];
+          const from = decodeMailboxName(args[0].v);
+          const to = decodeMailboxName(args[1].v);
+          if (!box.folders[from]) return send(`${tag} NO no such folder\r\n`);
+          box.folders[to] = box.folders[from];
+          delete box.folders[from];
           return okDone();
         }
         case "APPEND": {
-          const folder = box.folders[args[0].v];
+          const folder = box.folders[decodeMailboxName(args[0].v)];
           if (!folder) return send(`${tag} NO [TRYCREATE] no such folder\r\n`);
           const flags = args[1]?.t === "list" ? (args[1].items ?? []).map((t) => t.v) : [];
           const raw = args[args.length - 1].v;

@@ -86,10 +86,38 @@ function inDomain(addresses: string[], domain: string): boolean {
 }
 
 /** IMAP criteria matching mail sent to, copied to, or sent from the domain. */
-function domainCriteria(domain: string): Arg[] {
+export function domainCriteria(domain: string): Arg[] {
   if (!domain) return [];
   const d = { str: "@" + domain };
   return ["OR", "OR", "TO", d, "CC", d, "FROM", d];
+}
+
+export function bytesToB64(bytes: Uint8Array): string {
+  let bin = "";
+  const chunk = 0x2000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+function headerBytes(body: Uint8Array): Uint8Array {
+  const header = new Uint8Array(body.length + 2);
+  header.set(body);
+  header.set([13, 10], body.length);
+  return header;
+}
+
+export async function parseHeaderEmail(body: Uint8Array) {
+  return PostalMime.parse(headerBytes(body));
+}
+
+export function addressesOf(email: { from?: unknown; to?: unknown; cc?: unknown }): string[] {
+  return [...addrList(email.from as Addr), ...addrList(email.to as Addr[]), ...addrList(email.cc as Addr[])];
+}
+
+export function visibleToDomain(addrs: string[], domain: string): boolean {
+  return inDomain(addrs, domain);
 }
 
 export async function withMailbox<T>(cfg: MailConfig, fn: (c: ImapClient) => Promise<T>): Promise<T> {
@@ -123,10 +151,7 @@ export { findRoleFolder };
 async function summarize(m: FetchedMessage, folder: string, domain: string): Promise<MessageSummary | null> {
   if (!m.body) return null;
   // A header block plus a blank line parses as a message with an empty body.
-  const header = new Uint8Array(m.body.length + 2);
-  header.set(m.body);
-  header.set([13, 10], m.body.length);
-  const email = await PostalMime.parse(header);
+  const email = await parseHeaderEmail(m.body);
   const addrs = [...addrList(email.from as Addr), ...addrList(email.to as Addr[]), ...addrList(email.cc as Addr[])];
   if (!inDomain(addrs, domain)) return null;
   return {
@@ -145,14 +170,12 @@ async function summarize(m: FetchedMessage, folder: string, domain: string): Pro
 export async function listFolders(cfg: MailConfig) {
   return withMailbox(cfg, async (c) => {
     const folders = annotateFolders(await c.listFolders());
+    const counts = await c.statusMany(folders.map((f) => f.name));
     for (const f of folders) {
-      try {
-        const st = await c.status(f.name);
-        f.messages = st.messages;
-        f.unread = st.unseen;
-      } catch {
-        /* STATUS isn't available on every folder */
-      }
+      const st = counts.get(f.name);
+      if (!st) continue;
+      f.messages = st.messages;
+      f.unread = st.unseen;
     }
     return folders;
   });
@@ -293,6 +316,8 @@ function deliveryHeaders(headers: { key: string; value: string }[] | undefined) 
 export interface ReadOptions {
   delivery_headers?: boolean;
   include_html?: boolean;
+  /** Body characters to return. Default 20000, max 200000. */
+  max_chars?: number;
 }
 
 function attachmentList(email: Awaited<ReturnType<typeof PostalMime.parse>>) {
@@ -314,8 +339,9 @@ async function parseVisible(cfg: MailConfig, m: FetchedMessage, uid: number, fol
     throw new Error(`Message ${uid} isn't to or from ${cfg.domain}, so this connector won't show it`);
   }
   let body = email.text?.trim() || (email.html ? htmlToText(email.html) : "");
-  const truncatedBody = body.length > MAX_BODY_CHARS;
-  if (truncatedBody) body = body.slice(0, MAX_BODY_CHARS);
+  const maxChars = Math.min(Math.max(opts.max_chars ?? MAX_BODY_CHARS, 1), 200000);
+  const truncatedBody = body.length > maxChars;
+  if (truncatedBody) body = body.slice(0, maxChars);
   return {
     uid,
     folder,
@@ -348,12 +374,8 @@ export async function assertUidsVisible(cfg: MailConfig, c: ImapClient, uids: nu
   for (const uid of uids) {
     const m = byUid.get(uid);
     if (!m?.body) throw new Error(`No message with id ${uid} in ${folder}`);
-    const header = new Uint8Array(m.body.length + 2);
-    header.set(m.body);
-    header.set([13, 10], m.body.length);
-    const email = await PostalMime.parse(header);
-    const addrs = [...addrList(email.from as Addr), ...addrList(email.to as Addr[]), ...addrList(email.cc as Addr[])];
-    if (!inDomain(addrs, cfg.domain)) {
+    const email = await parseHeaderEmail(m.body);
+    if (!inDomain(addressesOf(email), cfg.domain)) {
       throw new Error(`Message ${uid} isn't to or from ${cfg.domain}, so this connector won't change it`);
     }
   }
@@ -387,27 +409,38 @@ export async function readMessages(
   }
   const omitted = unique.slice(MAX_BATCH_READ);
   const take = unique.slice(0, MAX_BATCH_READ);
-  return withMailbox(cfg, async (c) => {
-    await c.examine(folder);
-    const messages: Awaited<ReturnType<typeof parseVisible>>[] = [];
-    const errors: { uid: number; error: string }[] = [];
-    for (const uid of take) {
-      try {
-        const m = await c.fetchRaw(uid, MAX_RAW_BYTES);
-        if (!m || !m.body) throw new Error(`No message with id ${uid} in ${folder}`);
-        messages.push(await parseVisible(cfg, m, uid, folder, opts));
-      } catch (e) {
-        errors.push({ uid, error: e instanceof Error ? e.message : "Couldn't read this message" });
-      }
+  return withMailbox(cfg, (c) => readMessagesOnClient(cfg, c, take, folder, opts, omitted));
+}
+
+export async function readMessagesOnClient(
+  cfg: MailConfig,
+  c: ImapClient,
+  uids: number[],
+  folder: string,
+  opts: ReadOptions = {},
+  omitted: number[] = [],
+) {
+  await c.examine(folder);
+  const fetched = await c.fetchRawMany(uids, MAX_RAW_BYTES);
+  const byUid = new Map(fetched.map((f) => [f.uid, f]));
+  const messages: Awaited<ReturnType<typeof parseVisible>>[] = [];
+  const errors: { uid: number; error: string }[] = [];
+  for (const uid of uids) {
+    try {
+      const m = byUid.get(uid);
+      if (!m || !m.body) throw new Error(`No message with id ${uid} in ${folder}`);
+      messages.push(await parseVisible(cfg, m, uid, folder, opts));
+    } catch (e) {
+      errors.push({ uid, error: e instanceof Error ? e.message : "Couldn't read this message" });
     }
-    return {
-      folder,
-      returned: messages.length,
-      messages,
-      ...(errors.length ? { errors } : {}),
-      ...(omitted.length ? { omitted_uids: omitted } : {}),
-    };
-  });
+  }
+  return {
+    folder,
+    returned: messages.length,
+    messages,
+    ...(errors.length ? { errors } : {}),
+    ...(omitted.length ? { omitted_uids: omitted } : {}),
+  };
 }
 
 function attachmentBytes(content: unknown): Uint8Array {
@@ -458,8 +491,6 @@ export async function readAttachment(
     const name = found.filename ?? "(unnamed)";
     const type = found.mimeType || "application/octet-stream";
     const text = looksLikeText(type, name) ? new TextDecoder("utf-8", { fatal: false }).decode(bytes) : undefined;
-    let bin = "";
-    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
     return {
       uid,
       folder,
@@ -467,7 +498,7 @@ export async function readAttachment(
       name,
       type,
       size: bytes.byteLength,
-      content_base64: btoa(bin),
+      content_base64: bytesToB64(bytes),
       ...(text !== undefined ? { text } : {}),
     };
   });
@@ -523,7 +554,7 @@ export async function sendMail(cfg: MailConfig, opts: SendOptions) {
   if (opts.reply_to_uid !== undefined) {
     const folder = opts.reply_to_folder || "INBOX";
     // Goes through the same domain filter as read_message: personal mail can't be replied to here.
-    const orig = await readOriginal(cfg, opts.reply_to_uid, folder);
+    const orig = await readOriginalHeaders(cfg, opts.reply_to_uid, folder);
     if (!orig.messageId) throw new Error(`Message ${opts.reply_to_uid} has no Message-ID, so a reply can't be threaded`);
     inReplyTo = orig.messageId;
     references = [...splitMessageIds(orig.references), ...(orig.inReplyTo ? splitMessageIds(orig.inReplyTo) : [])];
@@ -612,6 +643,28 @@ async function saveSentCopy(cfg: MailConfig, folder: string, raw: string) {
   } finally {
     await client.logout();
   }
+}
+
+export async function readOriginalHeaders(cfg: MailConfig, uid: number, folder: string) {
+  validateUid(uid);
+  folder = validateFolderName(folder);
+  return withMailbox(cfg, async (c) => {
+    await c.examine(folder);
+    const fetched = await c.fetchHeaders([uid]);
+    const m = fetched.find((f) => f.uid === uid);
+    if (!m?.body) throw new Error(`No message with id ${uid} in ${folder}`);
+    const email = await parseHeaderEmail(m.body);
+    if (!inDomain(addressesOf(email), cfg.domain)) {
+      throw new Error(`Message ${uid} isn't to or from ${cfg.domain}, so this connector won't reply to it`);
+    }
+    return {
+      messageId: email.messageId,
+      inReplyTo: email.inReplyTo,
+      references: email.references,
+      subject: email.subject ?? "",
+      from: fmtAddrs(email.from as Addr),
+    };
+  });
 }
 
 export async function readOriginal(cfg: MailConfig, uid: number, folder: string) {
@@ -709,12 +762,6 @@ export async function forwardMessage(
 
 function escapeHtml(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-}
-
-function bytesToB64(bytes: Uint8Array): string {
-  let bin = "";
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-  return btoa(bin);
 }
 
 export async function getProfile(cfg: MailConfig, account: { id: string; label: string; email: string }) {

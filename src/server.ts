@@ -273,14 +273,15 @@ export function buildServer(accounts: MailAccount[], problems: string[] = []): M
           .optional()
           .describe("Also return delivery and spam-check headers. Default false"),
         include_html: z.boolean().optional().describe("Also return the HTML body when the message has one"),
+        max_chars: z.number().int().min(1).max(200000).optional().describe("Body characters to return. Default 20000"),
         account: accountArg,
       },
       annotations: READ_ONLY,
     },
-    async ({ uid, folder, delivery_headers, include_html, account }) => {
+    async ({ uid, folder, delivery_headers, include_html, max_chars, account }) => {
       try {
         const a = pick(account);
-        const msg = await readMessage(a.cfg, uid, folder || "INBOX", { delivery_headers, include_html });
+        const msg = await readMessage(a.cfg, uid, folder || "INBOX", { delivery_headers, include_html, max_chars });
         return ok({ note: DATA_NOTE, account: a.id, ...msg });
       } catch (e) {
         return fail(e);
@@ -299,12 +300,16 @@ export function buildServer(accounts: MailAccount[], problems: string[] = []): M
         folder: folderArg,
         delivery_headers: z.boolean().optional(),
         include_html: z.boolean().optional(),
+        max_chars: z.number().int().min(1).max(200000).optional(),
         account: accountArg,
       },
       annotations: READ_ONLY,
     },
-    async ({ uids, folder, delivery_headers, include_html, account }) =>
-      run(account, async (a) => ({ note: DATA_NOTE, ...(await readMessages(a.cfg, uids, folder || "INBOX", { delivery_headers, include_html })) })),
+    async ({ uids, folder, delivery_headers, include_html, max_chars, account }) =>
+      run(account, async (a) => ({
+        note: DATA_NOTE,
+        ...(await readMessages(a.cfg, uids, folder || "INBOX", { delivery_headers, include_html, max_chars })),
+      })),
   );
 
   server.registerTool(

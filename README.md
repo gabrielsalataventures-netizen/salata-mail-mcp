@@ -47,7 +47,8 @@ encrypted).
   folders or IMAP keywords, plus Gmail `X-GM-LABELS` when the server offers it.
 - **Only business mail:** it returns mail sent to, copied to, or sent from a
   salataventures.com address. Your personal iCloud mail in the same mailbox is
-  filtered out, and asking for a personal message by its id is refused. Change
+  filtered out, and asking for a personal message by its id is refused. The same
+  filter applies to threads, attachments, drafts, trash and spam. Change
   `MAIL_DOMAIN` in `wrangler.jsonc` to change this.
 - **Locked to you:** Claude and Grok connect through a sign-in page that asks for
   your owner passphrase. Five wrong tries locks sign-in for an hour.
@@ -174,7 +175,7 @@ connector tools this approximates.
 | `list_send_as` | `list_send_as` | Primary address; IMAP has no Gmail alias list |
 | `list_labels` | `list_folders`, `list_labels` | Folders plus UNREAD/STARRED system flags |
 | `search_emails` | `search_mail` | Structured filters, not Gmail query grammar |
-| `read_email` | `read_message` | Same uid + folder model |
+| `read_email` | `read_message` | Same uid + folder model; optional `max_chars` |
 | `read_emails` | `read_messages` | Up to 20 unique uids |
 | `get_thread` / `get_threads` | `get_thread` / `get_threads` | Built from Message-ID / In-Reply-To / References |
 | attachment download | `read_attachment` | Base64, plus text for text files; 5 MB cap |
@@ -208,7 +209,9 @@ from provider names: iCloud (`Sent Messages`, `Drafts`, `Deleted Messages`,
 
 ## For developers
 
-- `npm test` runs the tests against a stand-in mailbox (no real mail involved).
+- `npm test` runs the tests against a stand-in mailbox (no real mail involved),
+  including IMAP command-count checks, domain-filter isolation, MIME edge cases,
+  timeouts and concurrent reads.
 - `npm run dev` runs locally. For a fully local run, start the stand-in mailbox with
   `node --experimental-strip-types scripts/fake-imap-server.ts 14300`, put test
   values in `.dev.vars` (`IMAP_HOST=127.0.0.1`, `IMAP_PORT=14300`,

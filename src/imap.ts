@@ -61,6 +61,13 @@ const WRITE_COMMANDS = new Set([
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8");
 const latin1 = new TextDecoder("latin1");
+const FETCH_CHUNK = 80;
+
+function uidChunks(uids: number[]): number[][] {
+  const out: number[][] = [];
+  for (let i = 0; i < uids.length; i += FETCH_CHUNK) out.push(uids.slice(i, i + FETCH_CHUNK));
+  return out;
+}
 
 export class ImapError extends Error {
   constructor(message: string, readonly kind: "auth" | "protocol" | "network" | "no" = "protocol") {
@@ -70,12 +77,38 @@ export class ImapError extends Error {
 
 /** Buffered reader over a byte stream that yields CRLF-terminated lines and fixed-size chunks. */
 class ByteReader {
-  private buf = new Uint8Array(0);
+  private buf = new Uint8Array(65536);
+  private start = 0;
+  private end = 0;
   private reader: ReadableStreamDefaultReader<Uint8Array>;
   private done = false;
 
   constructor(stream: ReadableStream<Uint8Array>) {
     this.reader = stream.getReader();
+  }
+
+  private available() {
+    return this.end - this.start;
+  }
+
+  private compact() {
+    if (this.start === 0) return;
+    this.buf.copyWithin(0, this.start, this.end);
+    this.end -= this.start;
+    this.start = 0;
+  }
+
+  private ensure(extra: number) {
+    if (this.buf.length - this.end >= extra) return;
+    this.compact();
+    if (this.buf.length - this.end >= extra) return;
+    let cap = this.buf.length;
+    while (cap - this.end < extra) cap *= 2;
+    const next = new Uint8Array(cap);
+    next.set(this.buf.subarray(this.start, this.end));
+    this.end -= this.start;
+    this.start = 0;
+    this.buf = next;
   }
 
   private async fill(): Promise<boolean> {
@@ -86,20 +119,19 @@ class ByteReader {
       return false;
     }
     if (value && value.length) {
-      const next = new Uint8Array(this.buf.length + value.length);
-      next.set(this.buf);
-      next.set(value, this.buf.length);
-      this.buf = next;
+      this.ensure(value.length);
+      this.buf.set(value, this.end);
+      this.end += value.length;
     }
     return true;
   }
 
   async readLine(): Promise<string> {
     for (;;) {
-      for (let i = 0; i + 1 < this.buf.length; i++) {
+      for (let i = this.start; i + 1 < this.end; i++) {
         if (this.buf[i] === 13 && this.buf[i + 1] === 10) {
-          const line = this.buf.subarray(0, i);
-          this.buf = this.buf.slice(i + 2);
+          const line = this.buf.subarray(this.start, i);
+          this.start = i + 2;
           // IMAP lines are mostly ASCII; latin1 keeps every byte as one char.
           return latin1.decode(line);
         }
@@ -109,11 +141,11 @@ class ByteReader {
   }
 
   async readBytes(n: number): Promise<Uint8Array> {
-    while (this.buf.length < n) {
+    while (this.available() < n) {
       if (!(await this.fill())) throw new ImapError("Mail server closed the connection", "network");
     }
-    const out = this.buf.slice(0, n);
-    this.buf = this.buf.slice(n);
+    const out = this.buf.slice(this.start, this.start + n);
+    this.start += n;
     return out;
   }
 
@@ -168,9 +200,27 @@ export class ImapClient {
     return Promise.race([
       p.finally(() => clearTimeout(timer)),
       new Promise<T>((_, reject) => {
-        timer = setTimeout(() => reject(new ImapError(`Timed out ${what}`, "network")), this.timeoutMs);
+        timer = setTimeout(() => {
+          void this.close();
+          reject(new ImapError(`Timed out ${what}`, "network"));
+        }, this.timeoutMs);
       }),
     ]);
+  }
+
+  private assertAllowed(name: string, args: Arg[] = []) {
+    if (name === "APPEND") {
+      const target = args[0];
+      const folder = typeof target !== "string" && target && "str" in target ? target.str : null;
+      const sentOk = !!this.appendFolder && folder === encodeMailboxName(this.appendFolder);
+      if (!this.write && !sentOk) {
+        throw new ImapError("Command APPEND is not allowed (read-only client)");
+      }
+    } else if (this.write) {
+      if (!WRITE_COMMANDS.has(name)) throw new ImapError(`Command ${name} is not allowed`);
+    } else if (!READ_COMMANDS.has(name)) {
+      throw new ImapError(`Command ${name} is not allowed (read-only client)`);
+    }
   }
 
   /** Read one full response (a line plus any literals it announces). */
@@ -208,18 +258,7 @@ export class ImapClient {
    * Arguments given as {str} are sent as quoted strings or synchronizing literals.
    */
   async command(name: string, args: Arg[] = [], opts: { secret?: boolean } = {}): Promise<ImapResponse[]> {
-    if (name === "APPEND") {
-      const target = args[0];
-      const folder = typeof target !== "string" && target && "str" in target ? target.str : null;
-      const sentOk = !!this.appendFolder && folder === encodeMailboxName(this.appendFolder);
-      if (!this.write && !sentOk) {
-        throw new ImapError("Command APPEND is not allowed (read-only client)");
-      }
-    } else if (this.write) {
-      if (!WRITE_COMMANDS.has(name)) throw new ImapError(`Command ${name} is not allowed`);
-    } else if (!READ_COMMANDS.has(name)) {
-      throw new ImapError(`Command ${name} is not allowed (read-only client)`);
-    }
+    this.assertAllowed(name, args);
     const tag = `A${++this.tagCounter}`;
     // Build segments: each segment ends where a literal must be sent.
     const segments: { text: string; literal?: Uint8Array }[] = [];
@@ -268,6 +307,52 @@ export class ImapClient {
       }
       untagged.push(r);
     }
+  }
+
+  /**
+   * Send several independent commands before reading replies.
+   * Used for STATUS across folders so LIST counts are not N round-trips.
+   */
+  async pipeline(ops: { name: string; args?: Arg[] }[]): Promise<ImapResponse[][]> {
+    if (!ops.length) return [];
+    const pending: { tag: string; name: string; untagged: ImapResponse[] }[] = [];
+    for (const op of ops) {
+      this.assertAllowed(op.name, op.args ?? []);
+      if ((op.args ?? []).some((a) => typeof a !== "string" && "bytes" in a)) {
+        throw new ImapError("Pipelined commands can't include literals");
+      }
+      const tag = `A${++this.tagCounter}`;
+      let line = `${tag} ${op.name}`;
+      for (const a of op.args ?? []) {
+        if (typeof a === "string") line += " " + a;
+        else if ("str" in a) {
+          const q = quoteImap(a.str);
+          if (q === null) throw new ImapError("Pipelined commands can't include literals");
+          line += " " + q;
+        } else {
+          throw new ImapError("Pipelined commands can't include literals");
+        }
+      }
+      await this.writer.write(encoder.encode(line + "\r\n"));
+      pending.push({ tag, name: op.name, untagged: [] });
+    }
+    const out: ImapResponse[][] = [];
+    for (const item of pending) {
+      for (;;) {
+        const r = await this.withTimeout(this.readResponse(), "waiting for the mail server");
+        if (r.tag === item.tag) {
+          this.lastTagged = r.text;
+          if (!/^OK\b/i.test(r.text)) throw this.failure(item.name, r);
+          out.push(item.untagged);
+          break;
+        }
+        if (r.tag === "*" && /^BYE\b/i.test(r.text)) {
+          throw new ImapError("Mail server ended the session", "network");
+        }
+        item.untagged.push(r);
+      }
+    }
+    return out;
   }
 
   private failure(name: string, r: ImapResponse, secret?: boolean): ImapError {
@@ -321,9 +406,7 @@ export class ImapClient {
     return parse(await this.command("LIST", ['""', '"*"']));
   }
 
-  /** Folder totals. Read-only. */
-  async status(folder: string): Promise<{ messages: number; unseen: number }> {
-    const res = await this.command("STATUS", [{ str: encodeMailboxName(folder) }, "(MESSAGES UNSEEN)"]);
+  private parseStatus(res: ImapResponse[]): { messages: number; unseen: number } {
     let messages = 0;
     let unseen = 0;
     for (const r of res) {
@@ -335,6 +418,32 @@ export class ImapClient {
       if (unseenM) unseen = Number(unseenM[1]);
     }
     return { messages, unseen };
+  }
+
+  /** Folder totals. Read-only. */
+  async status(folder: string): Promise<{ messages: number; unseen: number }> {
+    return this.parseStatus(await this.command("STATUS", [{ str: encodeMailboxName(folder) }, "(MESSAGES UNSEEN)"]));
+  }
+
+  /** STATUS for many folders in one pipelined burst. Failed folders are omitted. */
+  async statusMany(folders: string[]): Promise<Map<string, { messages: number; unseen: number }>> {
+    const out = new Map<string, { messages: number; unseen: number }>();
+    if (!folders.length) return out;
+    try {
+      const replies = await this.pipeline(
+        folders.map((folder) => ({ name: "STATUS", args: [{ str: encodeMailboxName(folder) }, "(MESSAGES UNSEEN)"] })),
+      );
+      folders.forEach((folder, i) => out.set(folder, this.parseStatus(replies[i] ?? [])));
+    } catch {
+      for (const folder of folders) {
+        try {
+          out.set(folder, await this.status(folder));
+        } catch {
+          /* STATUS isn't available on every folder */
+        }
+      }
+    }
+    return out;
   }
 
   /** Open a folder read-only. Returns the message count. */
@@ -377,25 +486,34 @@ export class ImapClient {
 
   /** Fetch headers for a set of UIDs (does not mark as read). */
   async fetchHeaders(uids: number[]): Promise<FetchedMessage[]> {
-    if (!uids.length) return [];
-    const res = await this.command("UID FETCH", [
-      uids.join(","),
-      "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO CC BCC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE)])",
-    ]);
-    return res.map(parseFetch).filter((m): m is FetchedMessage => m !== null);
+    const out: FetchedMessage[] = [];
+    for (const chunk of uidChunks(uids)) {
+      const res = await this.command("UID FETCH", [
+        chunk.join(","),
+        "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO CC BCC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE)])",
+      ]);
+      out.push(...res.map(parseFetch).filter((m): m is FetchedMessage => m !== null));
+    }
+    return out;
   }
 
   /** Fetch a whole raw message, capped at maxBytes (does not mark as read). */
   async fetchRaw(uid: number, maxBytes: number): Promise<FetchedMessage | null> {
-    const res = await this.command("UID FETCH", [
-      String(uid),
-      `(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[]<0.${maxBytes}>)`,
-    ]);
-    for (const r of res) {
-      const m = parseFetch(r);
-      if (m && m.uid === uid) return m;
+    const found = await this.fetchRawMany([uid], maxBytes);
+    return found.find((m) => m.uid === uid) ?? null;
+  }
+
+  /** Fetch several raw messages in as few UID FETCH commands as possible. */
+  async fetchRawMany(uids: number[], maxBytes: number): Promise<FetchedMessage[]> {
+    const out: FetchedMessage[] = [];
+    for (const chunk of uidChunks(uids)) {
+      const res = await this.command("UID FETCH", [
+        chunk.join(","),
+        `(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[]<0.${maxBytes}>)`,
+      ]);
+      out.push(...res.map(parseFetch).filter((m): m is FetchedMessage => m !== null));
     }
-    return null;
+    return out;
   }
 
   /**
@@ -461,23 +579,27 @@ export class ImapClient {
 
   /** Fetch BODYSTRUCTURE for attachment detection. Does not mark as read. */
   async fetchStructures(uids: number[]): Promise<{ uid: number; structure: string }[]> {
-    if (!uids.length) return [];
-    const res = await this.command("UID FETCH", [uids.join(","), "(UID BODYSTRUCTURE)"]);
     const out: { uid: number; structure: string }[] = [];
-    for (const r of res) {
-      if (r.tag !== "*") continue;
-      const uid = /\bUID (\d+)/i.exec(r.text);
-      const st = /\bBODYSTRUCTURE\s+(.*)$/i.exec(r.text);
-      if (uid && st) out.push({ uid: Number(uid[1]), structure: st[1] });
+    for (const chunk of uidChunks(uids)) {
+      const res = await this.command("UID FETCH", [chunk.join(","), "(UID BODYSTRUCTURE)"]);
+      for (const r of res) {
+        if (r.tag !== "*") continue;
+        const uid = /\bUID (\d+)/i.exec(r.text);
+        const st = /\bBODYSTRUCTURE\s+(.*)$/i.exec(r.text);
+        if (uid && st) out.push({ uid: Number(uid[1]), structure: st[1] });
+      }
     }
     return out;
   }
 
   /** Fetch flags for UIDs. Does not mark as read. */
   async fetchFlags(uids: number[]): Promise<{ uid: number; flags: string[] }[]> {
-    if (!uids.length) return [];
-    const res = await this.command("UID FETCH", [uids.join(","), "(UID FLAGS)"]);
-    return res.map(parseFetch).filter((m): m is FetchedMessage => m !== null).map((m) => ({ uid: m.uid, flags: m.flags }));
+    const out: { uid: number; flags: string[] }[] = [];
+    for (const chunk of uidChunks(uids)) {
+      const res = await this.command("UID FETCH", [chunk.join(","), "(UID FLAGS)"]);
+      out.push(...res.map(parseFetch).filter((m): m is FetchedMessage => m !== null).map((m) => ({ uid: m.uid, flags: m.flags })));
+    }
+    return out;
   }
 
   async logout() {
