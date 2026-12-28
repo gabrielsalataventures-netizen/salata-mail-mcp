@@ -4,6 +4,7 @@
  * nothing writes to the mailbox.
  */
 import net from "node:net";
+import { decodeMailboxName, encodeMailboxName } from "../src/imap";
 
 export interface FakeMessage {
   uid: number;
@@ -16,9 +17,28 @@ export interface FakeMailbox {
   user: string;
   pass: string;
   folders: Record<string, FakeMessage[]>;
+  folderFlags?: Record<string, string[]>;
 }
 
 const crlf = (s: string) => s.replace(/\r?\n/g, "\r\n");
+
+function defaultFlags(name: string): string[] {
+  const n = name.toLowerCase();
+  if (n === "inbox") return ["\\Inbox"];
+  if (n === "sent messages" || n === "sent" || n === "[gmail]/sent mail") return ["\\Sent"];
+  if (n === "drafts" || n === "[gmail]/drafts") return ["\\Drafts"];
+  if (n === "deleted messages" || n === "trash" || n === "[gmail]/trash") return ["\\Trash"];
+  if (n === "junk" || n === "spam" || n === "[gmail]/spam") return ["\\Junk"];
+  if (n === "archive" || n === "[gmail]/all mail") return ["\\Archive"];
+  return [];
+}
+
+function bodyStructure(raw: string): string {
+  if (/content-disposition:\s*attachment/i.test(raw) || /filename=/i.test(raw)) {
+    return `(("TEXT" "PLAIN" NIL NIL NIL "7BIT" 12 1)("APPLICATION" "PDF" ("NAME" "file.pdf") NIL NIL "BASE64" 20 NIL ("ATTACHMENT" ("FILENAME" "file.pdf")) NIL) "MIXED")`;
+  }
+  return `("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 12 1)`;
+}
 
 export function msg(uid: number, headers: Record<string, string>, body: string, flags: string[] = []): FakeMessage {
   const head = Object.entries(headers)
@@ -91,13 +111,24 @@ function matches(m: FakeMessage, toks: Tok[]): { ok: boolean; rest: Tok[] } {
       return { ok: true, rest };
     case "UNSEEN":
       return { ok: !m.flags.includes("\\Seen"), rest };
+    case "SEEN":
+      return { ok: m.flags.includes("\\Seen"), rest };
+    case "FLAGGED":
+      return { ok: m.flags.includes("\\Flagged"), rest };
+    case "UNFLAGGED":
+      return { ok: !m.flags.includes("\\Flagged"), rest };
     case "FROM":
     case "TO":
     case "CC":
+    case "BCC":
     case "SUBJECT":
       return take((a) => lower(header(m.raw, key === "SUBJECT" ? "Subject" : key)).includes(lower(a)));
     case "TEXT":
       return take((a) => lower(m.raw).includes(lower(a)));
+    case "HEADER": {
+      const [field, value, ...r] = rest;
+      return { ok: lower(header(m.raw, field.v)).includes(lower(value.v.replace(/^<|>$/g, ""))), rest: r };
+    }
     case "SINCE":
     case "BEFORE":
       return take(() => true);
@@ -115,6 +146,7 @@ export function startFakeImap(box: FakeMailbox, port = 0): Promise<{ port: numbe
   const log: string[] = [];
   const server = net.createServer((sock) => {
     let selected: FakeMessage[] | null = null;
+    let selectedName: string | null = null;
     let buf = Buffer.alloc(0);
     let pending = ""; // line being assembled across literals
     let literalNeed = 0;
@@ -135,20 +167,33 @@ export function startFakeImap(box: FakeMailbox, port = 0): Promise<{ port: numbe
       const okDone = (t = "done") => send(`${tag} OK ${t}\r\n`);
       switch (cmd) {
         case "CAPABILITY":
-          send("* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\n");
+          send("* CAPABILITY IMAP4rev1 AUTH=PLAIN MOVE UIDPLUS SPECIAL-USE\r\n");
           return okDone();
         case "LOGIN":
           if (args[0].v === box.user && args[1].v === box.pass) return okDone("LOGIN completed");
           return send(`${tag} NO [AUTHENTICATIONFAILED] Authentication failed\r\n`);
         case "LIST":
-          for (const f of Object.keys(box.folders)) send(`* LIST (\\HasNoChildren) "/" "${f}"\r\n`);
+          for (const f of Object.keys(box.folders)) {
+            const extra = box.folderFlags?.[f] ?? defaultFlags(f);
+            send(`* LIST (\\HasNoChildren${extra.length ? " " + extra.join(" ") : ""}) "/" "${encodeMailboxName(f)}"\r\n`);
+          }
           return okDone();
-        case "EXAMINE": {
-          const f = box.folders[args[0].v];
+        case "STATUS": {
+          const f = box.folders[decodeMailboxName(args[0].v)];
+          if (!f) return send(`${tag} NO no such folder\r\n`);
+          const unseen = f.filter((m) => !m.flags.includes("\\Seen")).length;
+          send(`* STATUS "${args[0].v}" (MESSAGES ${f.length} UNSEEN ${unseen})\r\n`);
+          return okDone();
+        }
+        case "EXAMINE":
+        case "SELECT": {
+          const name = decodeMailboxName(args[0].v);
+          const f = box.folders[name];
           if (!f) return send(`${tag} NO no such folder\r\n`);
           selected = f;
+          selectedName = name;
           send(`* ${f.length} EXISTS\r\n`);
-          return send(`${tag} OK [READ-ONLY] EXAMINE completed\r\n`);
+          return send(`${tag} OK [${cmd === "SELECT" ? "READ-WRITE" : "READ-ONLY"}] ${cmd} completed\r\n`);
         }
         case "UID SEARCH": {
           if (!selected) return send(`${tag} BAD no folder\r\n`);
@@ -173,6 +218,14 @@ export function startFakeImap(box: FakeMailbox, port = 0): Promise<{ port: numbe
           const items = rest.slice(rest.indexOf("("));
           selected.forEach((m, idx) => {
             if (!set.includes(m.uid)) return;
+            if (/\bBODYSTRUCTURE\b/i.test(items) && !/BODY\.PEEK|BODY\[/i.test(items)) {
+              send(`* ${idx + 1} FETCH (UID ${m.uid} BODYSTRUCTURE ${bodyStructure(m.raw)})\r\n`);
+              return;
+            }
+            if (/\bFLAGS\b/i.test(items) && !/BODY\.PEEK|BODY\[|RFC822/i.test(items)) {
+              send(`* ${idx + 1} FETCH (UID ${m.uid} FLAGS (${m.flags.join(" ")}))\r\n`);
+              return;
+            }
             let body = "";
             const hf = /HEADER\.FIELDS \(([^)]*)\)/i.exec(items);
             if (hf) {
@@ -196,8 +249,77 @@ export function startFakeImap(box: FakeMailbox, port = 0): Promise<{ port: numbe
           });
           return okDone();
         }
+        case "UID STORE": {
+          if (!selected) return send(`${tag} BAD no folder\r\n`);
+          const set = args[0].v.split(",").map(Number);
+          const op = args[1].v.toUpperCase();
+          const flags = args[2]?.t === "list" ? (args[2].items ?? []).map((t) => t.v) : [];
+          selected.forEach((m, idx) => {
+            if (!set.includes(m.uid)) return;
+            if (op === "+FLAGS" || op === "+X-GM-LABELS") {
+              for (const f of flags) if (!m.flags.includes(f)) m.flags.push(f);
+            } else if (op === "-FLAGS" || op === "-X-GM-LABELS") {
+              m.flags = m.flags.filter((f) => !flags.includes(f));
+            } else {
+              m.flags = [...flags];
+            }
+            send(`* ${idx + 1} FETCH (UID ${m.uid} FLAGS (${m.flags.join(" ")}))\r\n`);
+          });
+          return okDone();
+        }
+        case "UID COPY":
+        case "UID MOVE": {
+          if (!selected || !selectedName) return send(`${tag} BAD no folder\r\n`);
+          const set = args[0].v.split(",").map(Number);
+          const dest = box.folders[decodeMailboxName(args[1].v)];
+          if (!dest) return send(`${tag} NO [TRYCREATE] no such folder\r\n`);
+          const moving = selected.filter((m) => set.includes(m.uid));
+          for (const m of moving) {
+            const uid = Math.max(0, ...Object.values(box.folders).flat().map((x) => x.uid)) + 1;
+            dest.push({ ...m, uid, flags: [...m.flags] });
+          }
+          if (cmd === "UID MOVE") {
+            box.folders[selectedName] = selected.filter((m) => !set.includes(m.uid));
+            selected = box.folders[selectedName];
+          }
+          return okDone();
+        }
+        case "UID EXPUNGE":
+        case "EXPUNGE": {
+          if (!selected || !selectedName) return send(`${tag} BAD no folder\r\n`);
+          const set = cmd === "UID EXPUNGE" ? args[0].v.split(",").map(Number) : null;
+          const keep: FakeMessage[] = [];
+          selected.forEach((m, idx) => {
+            const doomed = m.flags.includes("\\Deleted") && (!set || set.includes(m.uid));
+            if (doomed) send(`* ${idx + 1} EXPUNGE\r\n`);
+            else keep.push(m);
+          });
+          box.folders[selectedName] = keep;
+          selected = keep;
+          return okDone();
+        }
+        case "CREATE": {
+          const created = decodeMailboxName(args[0].v);
+          if (box.folders[created]) return send(`${tag} NO folder exists\r\n`);
+          box.folders[created] = [];
+          return okDone();
+        }
+        case "DELETE": {
+          const del = decodeMailboxName(args[0].v);
+          if (!box.folders[del]) return send(`${tag} NO no such folder\r\n`);
+          delete box.folders[del];
+          return okDone();
+        }
+        case "RENAME": {
+          const from = decodeMailboxName(args[0].v);
+          const to = decodeMailboxName(args[1].v);
+          if (!box.folders[from]) return send(`${tag} NO no such folder\r\n`);
+          box.folders[to] = box.folders[from];
+          delete box.folders[from];
+          return okDone();
+        }
         case "APPEND": {
-          const folder = box.folders[args[0].v];
+          const folder = box.folders[decodeMailboxName(args[0].v)];
           if (!folder) return send(`${tag} NO [TRYCREATE] no such folder\r\n`);
           const flags = args[1]?.t === "list" ? (args[1].items ?? []).map((t) => t.v) : [];
           const raw = args[args.length - 1].v;
@@ -309,6 +431,10 @@ export function sampleMailbox(): FakeMailbox {
           ["\\Seen"],
         ),
       ],
+      Drafts: [],
+      "Deleted Messages": [],
+      Junk: [],
+      Archive: [],
       "Sent Messages": [
         msg(
           201,

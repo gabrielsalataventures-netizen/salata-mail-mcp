@@ -1,5 +1,6 @@
 import PostalMime from "postal-mime";
-import { Address, composeMessage, parseAddress, splitMessageIds } from "./compose";
+import { Address, ComposeAttachment, composeMessage, decodeBase64, parseAddress, splitMessageIds } from "./compose";
+import { annotateFolders, findRoleFolder, structureHasAttachment, validateFolderName, validateUid } from "./folders";
 import { Arg, Connector, FetchedMessage, ImapClient, imapDate } from "./imap";
 import { SmtpClient, SmtpStream, smtpUsernames } from "./smtp";
 
@@ -45,7 +46,11 @@ export interface MessageSummary {
 }
 
 const MAX_RAW_BYTES = 2 * 1024 * 1024;
+const MAX_ATTACH_RAW_BYTES = 12 * 1024 * 1024;
 const MAX_BODY_CHARS = 20000;
+export const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+export const MAX_BATCH_READ = 20;
+export const MAX_ORGANIZE = 100;
 
 type Addr = { name?: string; address?: string; group?: Addr[] };
 
@@ -81,13 +86,41 @@ function inDomain(addresses: string[], domain: string): boolean {
 }
 
 /** IMAP criteria matching mail sent to, copied to, or sent from the domain. */
-function domainCriteria(domain: string): Arg[] {
+export function domainCriteria(domain: string): Arg[] {
   if (!domain) return [];
   const d = { str: "@" + domain };
   return ["OR", "OR", "TO", d, "CC", d, "FROM", d];
 }
 
-async function withMailbox<T>(cfg: MailConfig, fn: (c: ImapClient) => Promise<T>): Promise<T> {
+export function bytesToB64(bytes: Uint8Array): string {
+  let bin = "";
+  const chunk = 0x2000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+function headerBytes(body: Uint8Array): Uint8Array {
+  const header = new Uint8Array(body.length + 2);
+  header.set(body);
+  header.set([13, 10], body.length);
+  return header;
+}
+
+export async function parseHeaderEmail(body: Uint8Array) {
+  return PostalMime.parse(headerBytes(body));
+}
+
+export function addressesOf(email: { from?: unknown; to?: unknown; cc?: unknown }): string[] {
+  return [...addrList(email.from as Addr), ...addrList(email.to as Addr[]), ...addrList(email.cc as Addr[])];
+}
+
+export function visibleToDomain(addrs: string[], domain: string): boolean {
+  return inDomain(addrs, domain);
+}
+
+export async function withMailbox<T>(cfg: MailConfig, fn: (c: ImapClient) => Promise<T>): Promise<T> {
   const client = new ImapClient(cfg.connector);
   try {
     await client.connect();
@@ -98,13 +131,27 @@ async function withMailbox<T>(cfg: MailConfig, fn: (c: ImapClient) => Promise<T>
   }
 }
 
+export async function withWriteMailbox<T>(cfg: MailConfig, fn: (c: ImapClient) => Promise<T>): Promise<T> {
+  const client = new ImapClient(cfg.connector, 20000, { write: true });
+  try {
+    await client.connect();
+    await client.login(cfg.username, cfg.password);
+    return await fn(client);
+  } finally {
+    await client.logout();
+  }
+}
+
+export async function loadSpecialFolders(c: ImapClient) {
+  return annotateFolders(await c.listFolders());
+}
+
+export { findRoleFolder };
+
 async function summarize(m: FetchedMessage, folder: string, domain: string): Promise<MessageSummary | null> {
   if (!m.body) return null;
   // A header block plus a blank line parses as a message with an empty body.
-  const header = new Uint8Array(m.body.length + 2);
-  header.set(m.body);
-  header.set([13, 10], m.body.length);
-  const email = await PostalMime.parse(header);
+  const email = await parseHeaderEmail(m.body);
   const addrs = [...addrList(email.from as Addr), ...addrList(email.to as Addr[]), ...addrList(email.cc as Addr[])];
   if (!inDomain(addrs, domain)) return null;
   return {
@@ -121,7 +168,17 @@ async function summarize(m: FetchedMessage, folder: string, domain: string): Pro
 }
 
 export async function listFolders(cfg: MailConfig) {
-  return withMailbox(cfg, (c) => c.listFolders());
+  return withMailbox(cfg, async (c) => {
+    const folders = annotateFolders(await c.listFolders());
+    const counts = await c.statusMany(folders.map((f) => f.name));
+    for (const f of folders) {
+      const st = counts.get(f.name);
+      if (!st) continue;
+      f.messages = st.messages;
+      f.unread = st.unseen;
+    }
+    return folders;
+  });
 }
 
 export interface SearchOptions {
@@ -129,11 +186,19 @@ export interface SearchOptions {
   text?: string;
   from?: string;
   to?: string;
+  cc?: string;
+  bcc?: string;
   subject?: string;
   since?: string;
   before?: string;
   unread_only?: boolean;
+  read_status?: "read" | "unread";
+  flagged?: boolean;
+  starred?: boolean;
+  has_attachment?: boolean;
+  message_id?: string;
   limit?: number;
+  offset?: number;
 }
 
 function parseDay(value: string, field: string): Date {
@@ -143,36 +208,60 @@ function parseDay(value: string, field: string): Date {
 }
 
 export async function searchMail(cfg: MailConfig, opts: SearchOptions) {
-  const folder = opts.folder || "INBOX";
+  const folder = validateFolderName(opts.folder || "INBOX");
   const limit = Math.min(Math.max(opts.limit ?? 20, 1), 50);
+  const offset = Math.max(opts.offset ?? 0, 0);
   const criteria: Arg[] = [];
   if (opts.since) criteria.push("SINCE", imapDate(parseDay(opts.since, "since")));
   if (opts.before) criteria.push("BEFORE", imapDate(parseDay(opts.before, "before")));
   if (opts.from) criteria.push("FROM", { str: opts.from });
   if (opts.to) criteria.push("TO", { str: opts.to });
+  if (opts.cc) criteria.push("CC", { str: opts.cc });
+  if (opts.bcc) criteria.push("BCC", { str: opts.bcc });
   if (opts.subject) criteria.push("SUBJECT", { str: opts.subject });
   if (opts.text) criteria.push("TEXT", { str: opts.text });
-  if (opts.unread_only) criteria.push("UNSEEN");
+  if (opts.message_id) criteria.push("HEADER", "Message-ID", { str: opts.message_id.replace(/^<|>$/g, "") });
+  const unread = opts.unread_only || opts.read_status === "unread";
+  const readOnly = opts.read_status === "read";
+  if (unread) criteria.push("UNSEEN");
+  if (readOnly) criteria.push("SEEN");
+  if (opts.flagged || opts.starred) criteria.push("FLAGGED");
   criteria.push(...domainCriteria(cfg.domain));
   if (!criteria.length) criteria.push("ALL");
 
   return withMailbox(cfg, async (c) => {
     await c.examine(folder);
-    const uids = await c.search(criteria);
+    let uids = await c.search(criteria);
+    if (opts.has_attachment !== undefined) {
+      const structs = await c.fetchStructures(uids);
+      const withAtt = new Set(structs.filter((s) => structureHasAttachment(s.structure)).map((s) => s.uid));
+      uids = uids.filter((u) => (opts.has_attachment ? withAtt.has(u) : !withAtt.has(u)));
+    }
     const total = uids.length;
     // Newest first: highest UIDs. Fetch a few extra in case the header check drops some.
-    const pick = uids.slice(-Math.min(limit * 2, 100)).reverse();
-    const fetched = await c.fetchHeaders(pick);
+    const newest = uids.slice().reverse();
+    const window = newest.slice(offset, offset + Math.min(limit * 2, 100));
+    const fetched = await c.fetchHeaders(window);
     const byUid = new Map(fetched.map((f) => [f.uid, f]));
     const results: MessageSummary[] = [];
-    for (const uid of pick) {
+    let consumed = 0;
+    for (const uid of window) {
+      consumed++;
       const f = byUid.get(uid);
       if (!f) continue;
       const s = await summarize(f, folder, cfg.domain);
       if (s) results.push(s);
       if (results.length >= limit) break;
     }
-    return { folder, total_matches: total, returned: results.length, messages: results };
+    const next = offset + consumed;
+    return {
+      folder,
+      total_matches: total,
+      returned: results.length,
+      offset,
+      ...(next < newest.length ? { next_offset: next } : {}),
+      messages: results,
+    };
   });
 }
 
@@ -183,7 +272,7 @@ function byteSize(content: unknown): number {
   return 0;
 }
 
-function htmlToText(html: string): string {
+export function htmlToText(html: string): string {
   return html
     .replace(/<(script|style|head)[^>]*>[\s\S]*?<\/\1>/gi, "")
     .replace(/<br\s*\/?>/gi, "\n")
@@ -224,44 +313,202 @@ function deliveryHeaders(headers: { key: string; value: string }[] | undefined) 
   return out;
 }
 
-export async function readMessage(cfg: MailConfig, uid: number, folder = "INBOX", opts: { delivery_headers?: boolean } = {}) {
+export interface ReadOptions {
+  delivery_headers?: boolean;
+  include_html?: boolean;
+  /** Body characters to return. Default 20000, max 200000. */
+  max_chars?: number;
+}
+
+function attachmentList(email: Awaited<ReturnType<typeof PostalMime.parse>>) {
+  return (email.attachments ?? [])
+    .filter((a) => a.disposition !== "inline" || a.filename)
+    .map((a, index) => ({
+      index,
+      name: a.filename ?? "(unnamed)",
+      type: a.mimeType,
+      size_kb: Math.max(1, Math.round(byteSize(a.content as unknown) / 1024)),
+    }));
+}
+
+async function parseVisible(cfg: MailConfig, m: FetchedMessage, uid: number, folder: string, opts: ReadOptions = {}) {
+  if (!m.body) throw new Error(`No message with id ${uid} in ${folder}`);
+  const email = await PostalMime.parse(m.body);
+  const addrs = [...addrList(email.from as Addr), ...addrList(email.to as Addr[]), ...addrList(email.cc as Addr[])];
+  if (!inDomain(addrs, cfg.domain)) {
+    throw new Error(`Message ${uid} isn't to or from ${cfg.domain}, so this connector won't show it`);
+  }
+  let body = email.text?.trim() || (email.html ? htmlToText(email.html) : "");
+  const maxChars = Math.min(Math.max(opts.max_chars ?? MAX_BODY_CHARS, 1), 200000);
+  const truncatedBody = body.length > maxChars;
+  if (truncatedBody) body = body.slice(0, maxChars);
+  return {
+    uid,
+    folder,
+    date: email.date ? new Date(email.date).toISOString() : m.internalDate ?? null,
+    from: fmtAddrs(email.from as Addr),
+    to: fmtAddrs(email.to as Addr[]),
+    cc: fmtAddrs(email.cc as Addr[]) || undefined,
+    bcc: fmtAddrs(email.bcc as Addr[]) || undefined,
+    reply_to: fmtAddrs(email.replyTo as Addr[]) || undefined,
+    subject: email.subject ?? "(no subject)",
+    message_id: email.messageId,
+    in_reply_to: email.inReplyTo,
+    references: email.references,
+    unread: !m.flags.some((f) => f.toLowerCase() === "\\seen"),
+    flagged: m.flags.some((f) => f.toLowerCase() === "\\flagged"),
+    flags: m.flags,
+    attachments: attachmentList(email),
+    body,
+    ...(opts.include_html && email.html ? { html_body: email.html } : {}),
+    ...(opts.delivery_headers ? { delivery_headers: deliveryHeaders(email.headers as { key: string; value: string }[]) } : {}),
+    ...(truncatedBody ? { body_truncated: true } : {}),
+    ...(m.size && m.size > MAX_RAW_BYTES ? { message_truncated: true } : {}),
+  };
+}
+
+/** Refuse missing or domain-filtered messages before a mutating tool changes them. */
+export async function assertUidsVisible(cfg: MailConfig, c: ImapClient, uids: number[], folder: string) {
+  const fetched = await c.fetchHeaders(uids);
+  const byUid = new Map(fetched.map((f) => [f.uid, f]));
+  for (const uid of uids) {
+    const m = byUid.get(uid);
+    if (!m?.body) throw new Error(`No message with id ${uid} in ${folder}`);
+    const email = await parseHeaderEmail(m.body);
+    if (!inDomain(addressesOf(email), cfg.domain)) {
+      throw new Error(`Message ${uid} isn't to or from ${cfg.domain}, so this connector won't change it`);
+    }
+  }
+}
+
+export async function readMessage(cfg: MailConfig, uid: number, folder = "INBOX", opts: ReadOptions = {}) {
+  validateUid(uid);
+  folder = validateFolderName(folder);
   return withMailbox(cfg, async (c) => {
     await c.examine(folder);
     const m = await c.fetchRaw(uid, MAX_RAW_BYTES);
+    if (!m || !m.body) throw new Error(`No message with id ${uid} in ${folder}`);
+    return parseVisible(cfg, m, uid, folder, opts);
+  });
+}
+
+export async function readMessages(
+  cfg: MailConfig,
+  uids: number[],
+  folder = "INBOX",
+  opts: ReadOptions = {},
+) {
+  folder = validateFolderName(folder);
+  const unique: number[] = [];
+  const seen = new Set<number>();
+  for (const uid of uids) {
+    validateUid(uid);
+    if (seen.has(uid)) continue;
+    seen.add(uid);
+    unique.push(uid);
+  }
+  const omitted = unique.slice(MAX_BATCH_READ);
+  const take = unique.slice(0, MAX_BATCH_READ);
+  return withMailbox(cfg, (c) => readMessagesOnClient(cfg, c, take, folder, opts, omitted));
+}
+
+export async function readMessagesOnClient(
+  cfg: MailConfig,
+  c: ImapClient,
+  uids: number[],
+  folder: string,
+  opts: ReadOptions = {},
+  omitted: number[] = [],
+) {
+  await c.examine(folder);
+  const fetched = await c.fetchRawMany(uids, MAX_RAW_BYTES);
+  const byUid = new Map(fetched.map((f) => [f.uid, f]));
+  const messages: Awaited<ReturnType<typeof parseVisible>>[] = [];
+  const errors: { uid: number; error: string }[] = [];
+  for (const uid of uids) {
+    try {
+      const m = byUid.get(uid);
+      if (!m || !m.body) throw new Error(`No message with id ${uid} in ${folder}`);
+      messages.push(await parseVisible(cfg, m, uid, folder, opts));
+    } catch (e) {
+      errors.push({ uid, error: e instanceof Error ? e.message : "Couldn't read this message" });
+    }
+  }
+  return {
+    folder,
+    returned: messages.length,
+    messages,
+    ...(errors.length ? { errors } : {}),
+    ...(omitted.length ? { omitted_uids: omitted } : {}),
+  };
+}
+
+function attachmentBytes(content: unknown): Uint8Array {
+  if (content instanceof ArrayBuffer) return new Uint8Array(content);
+  if (ArrayBuffer.isView(content)) return new Uint8Array(content.buffer, content.byteOffset, content.byteLength);
+  if (typeof content === "string") return new TextEncoder().encode(content);
+  return new Uint8Array();
+}
+
+function looksLikeText(mime: string, filename: string): boolean {
+  return (
+    /^text\//i.test(mime) ||
+    /json|xml|javascript|csv/i.test(mime) ||
+    /\.(txt|csv|json|xml|md|html?|ics)$/i.test(filename)
+  );
+}
+
+export async function readAttachment(
+  cfg: MailConfig,
+  uid: number,
+  folder: string,
+  which: { index?: number; filename?: string },
+) {
+  validateUid(uid);
+  folder = validateFolderName(folder);
+  if (which.index === undefined && !which.filename) throw new Error("Pass attachment index or filename");
+  return withMailbox(cfg, async (c) => {
+    await c.examine(folder);
+    const m = await c.fetchRaw(uid, MAX_ATTACH_RAW_BYTES);
     if (!m || !m.body) throw new Error(`No message with id ${uid} in ${folder}`);
     const email = await PostalMime.parse(m.body);
     const addrs = [...addrList(email.from as Addr), ...addrList(email.to as Addr[]), ...addrList(email.cc as Addr[])];
     if (!inDomain(addrs, cfg.domain)) {
       throw new Error(`Message ${uid} isn't to or from ${cfg.domain}, so this connector won't show it`);
     }
-    let body = email.text?.trim() || (email.html ? htmlToText(email.html) : "");
-    const truncatedBody = body.length > MAX_BODY_CHARS;
-    if (truncatedBody) body = body.slice(0, MAX_BODY_CHARS);
+    const atts = (email.attachments ?? []).filter((a) => a.disposition !== "inline" || a.filename);
+    let found = which.index !== undefined ? atts[which.index] : undefined;
+    if (!found && which.filename) {
+      const matches = atts.filter((a) => (a.filename ?? "") === which.filename);
+      if (matches.length > 1) throw new Error(`More than one attachment is named "${which.filename}". Pass index instead.`);
+      found = matches[0];
+    }
+    if (!found) throw new Error("No attachment matched that index or filename");
+    const bytes = attachmentBytes(found.content as unknown);
+    if (bytes.byteLength > MAX_ATTACHMENT_BYTES) {
+      throw new Error(`Attachment is larger than ${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MB`);
+    }
+    const name = found.filename ?? "(unnamed)";
+    const type = found.mimeType || "application/octet-stream";
+    const text = looksLikeText(type, name) ? new TextDecoder("utf-8", { fatal: false }).decode(bytes) : undefined;
     return {
       uid,
       folder,
-      date: email.date ? new Date(email.date).toISOString() : m.internalDate ?? null,
-      from: fmtAddrs(email.from as Addr),
-      to: fmtAddrs(email.to as Addr[]),
-      cc: fmtAddrs(email.cc as Addr[]) || undefined,
-      reply_to: fmtAddrs(email.replyTo as Addr[]) || undefined,
-      subject: email.subject ?? "(no subject)",
-      message_id: email.messageId,
-      in_reply_to: email.inReplyTo,
-      unread: !m.flags.some((f) => f.toLowerCase() === "\\seen"),
-      attachments: (email.attachments ?? [])
-        .filter((a) => a.disposition !== "inline" || a.filename)
-        .map((a) => ({
-          name: a.filename ?? "(unnamed)",
-          type: a.mimeType,
-          size_kb: Math.max(1, Math.round(byteSize(a.content as unknown) / 1024)),
-        })),
-      body,
-      ...(opts.delivery_headers ? { delivery_headers: deliveryHeaders(email.headers as { key: string; value: string }[]) } : {}),
-      ...(truncatedBody ? { body_truncated: true } : {}),
-      ...(m.size && m.size > MAX_RAW_BYTES ? { message_truncated: true } : {}),
+      index: which.index ?? atts.indexOf(found),
+      name,
+      type,
+      size: bytes.byteLength,
+      content_base64: bytesToB64(bytes),
+      ...(text !== undefined ? { text } : {}),
     };
   });
+}
+
+export interface AttachmentInput {
+  filename?: string;
+  content_base64: string;
+  content_type?: string;
+  inline?: boolean;
 }
 
 export interface SendOptions {
@@ -270,11 +517,23 @@ export interface SendOptions {
   bcc?: string[];
   subject?: string;
   body: string;
+  html_body?: string;
+  attachments?: AttachmentInput[];
   /** Reply to a message in the mailbox: its uid and folder from search_mail. */
   reply_to_uid?: number;
   reply_to_folder?: string;
   /** Or reply by Message-ID (as read_message returns it). */
   in_reply_to?: string;
+}
+
+export function parseAttachments(list: AttachmentInput[] | undefined): ComposeAttachment[] {
+  if (!list?.length) return [];
+  return list.map((a, i) => ({
+    filename: a.filename,
+    content: decodeBase64(a.content_base64, `attachments[${i}].content_base64`),
+    mimeType: a.content_type,
+    inline: a.inline,
+  }));
 }
 
 const replyPrefix = (subject: string) => (/^\s*re:/i.test(subject) ? subject : `Re: ${subject}`);
@@ -295,7 +554,7 @@ export async function sendMail(cfg: MailConfig, opts: SendOptions) {
   if (opts.reply_to_uid !== undefined) {
     const folder = opts.reply_to_folder || "INBOX";
     // Goes through the same domain filter as read_message: personal mail can't be replied to here.
-    const orig = await readOriginal(cfg, opts.reply_to_uid, folder);
+    const orig = await readOriginalHeaders(cfg, opts.reply_to_uid, folder);
     if (!orig.messageId) throw new Error(`Message ${opts.reply_to_uid} has no Message-ID, so a reply can't be threaded`);
     inReplyTo = orig.messageId;
     references = [...splitMessageIds(orig.references), ...(orig.inReplyTo ? splitMessageIds(orig.inReplyTo) : [])];
@@ -305,7 +564,20 @@ export async function sendMail(cfg: MailConfig, opts: SendOptions) {
   if (!subject) throw new Error("Add a subject");
 
   const date = new Date();
-  const base = { from, to, cc, bcc, subject, body: opts.body ?? "", inReplyTo, references, date };
+  const attachments = parseAttachments(opts.attachments);
+  const base = {
+    from,
+    to,
+    cc,
+    bcc,
+    subject,
+    body: opts.body ?? "",
+    htmlBody: opts.html_body,
+    attachments,
+    inReplyTo,
+    references,
+    date,
+  };
   const { raw, messageId } = composeMessage(base);
   // The copy kept in Sent is the same message with the Bcc line, as mail apps keep it.
   const sentCopy = composeMessage({ ...base, messageId, bccHeader: true }).raw;
@@ -348,6 +620,8 @@ export async function sendMail(cfg: MailConfig, opts: SendOptions) {
       ...(bcc.length ? { bcc: opts.bcc } : {}),
       subject,
       message_id: messageId,
+      ...(opts.html_body ? { html: true } : {}),
+      ...(attachments.length ? { attachments: attachments.map((a) => a.filename ?? "(unnamed)") } : {}),
       ...(inReplyTo ? { in_reply_to: inReplyTo } : {}),
       ...(replyingTo ? { replying_to: replyingTo } : {}),
       accepted: result.accepted,
@@ -371,10 +645,34 @@ async function saveSentCopy(cfg: MailConfig, folder: string, raw: string) {
   }
 }
 
-async function readOriginal(cfg: MailConfig, uid: number, folder: string) {
+export async function readOriginalHeaders(cfg: MailConfig, uid: number, folder: string) {
+  validateUid(uid);
+  folder = validateFolderName(folder);
   return withMailbox(cfg, async (c) => {
     await c.examine(folder);
-    const m = await c.fetchRaw(uid, MAX_RAW_BYTES);
+    const fetched = await c.fetchHeaders([uid]);
+    const m = fetched.find((f) => f.uid === uid);
+    if (!m?.body) throw new Error(`No message with id ${uid} in ${folder}`);
+    const email = await parseHeaderEmail(m.body);
+    if (!inDomain(addressesOf(email), cfg.domain)) {
+      throw new Error(`Message ${uid} isn't to or from ${cfg.domain}, so this connector won't reply to it`);
+    }
+    return {
+      messageId: email.messageId,
+      inReplyTo: email.inReplyTo,
+      references: email.references,
+      subject: email.subject ?? "",
+      from: fmtAddrs(email.from as Addr),
+    };
+  });
+}
+
+export async function readOriginal(cfg: MailConfig, uid: number, folder: string) {
+  validateUid(uid);
+  folder = validateFolderName(folder);
+  return withMailbox(cfg, async (c) => {
+    await c.examine(folder);
+    const m = await c.fetchRaw(uid, MAX_ATTACH_RAW_BYTES);
     if (!m || !m.body) throw new Error(`No message with id ${uid} in ${folder}`);
     const email = await PostalMime.parse(m.body);
     const addrs = [...addrList(email.from as Addr), ...addrList(email.to as Addr[]), ...addrList(email.cc as Addr[])];
@@ -387,6 +685,109 @@ async function readOriginal(cfg: MailConfig, uid: number, folder: string) {
       references: email.references,
       subject: email.subject ?? "",
       from: fmtAddrs(email.from as Addr),
+      to: fmtAddrs(email.to as Addr[]),
+      cc: fmtAddrs(email.cc as Addr[]) || undefined,
+      date: email.date ? new Date(email.date).toISOString() : m.internalDate ?? null,
+      text: email.text?.trim() || (email.html ? htmlToText(email.html) : ""),
+      html: email.html,
+      attachments: (email.attachments ?? [])
+        .filter((a) => a.disposition !== "inline" || a.filename)
+        .map((a) => ({
+          filename: a.filename ?? "(unnamed)",
+          mimeType: a.mimeType,
+          content: attachmentBytes(a.content as unknown),
+        })),
     };
   });
+}
+
+const fwdPrefix = (subject: string) => (/^\s*fwd?:/i.test(subject) ? subject : `Fwd: ${subject}`);
+
+export async function forwardMessage(
+  cfg: MailConfig,
+  opts: {
+    uid: number;
+    folder?: string;
+    to: string[];
+    cc?: string[];
+    bcc?: string[];
+    comment?: string;
+    html_body?: string;
+    attachments?: string[];
+    include_attachments?: boolean;
+  },
+) {
+  const folder = opts.folder || "INBOX";
+  const orig = await readOriginal(cfg, opts.uid, folder);
+  const names = opts.attachments ?? (opts.include_attachments ? orig.attachments.map((a) => a.filename) : []);
+  const picked: ComposeAttachment[] = [];
+  for (const name of names) {
+    const matches = orig.attachments.filter((a) => a.filename === name);
+    if (!matches.length) throw new Error(`The original has no attachment named "${name}"`);
+    if (matches.length > 1) throw new Error(`More than one attachment is named "${name}"`);
+    picked.push({ filename: matches[0].filename, content: matches[0].content, mimeType: matches[0].mimeType });
+  }
+  const quoted =
+    `\n\n---------- Forwarded message ----------\n` +
+    `From: ${orig.from}\n` +
+    `Date: ${orig.date ?? ""}\n` +
+    `Subject: ${orig.subject}\n` +
+    `To: ${orig.to}\n` +
+    (orig.cc ? `Cc: ${orig.cc}\n` : "") +
+    `\n${orig.text}`;
+  const body = `${opts.comment?.trim() ? opts.comment.trim() + quoted : quoted.trimStart()}`;
+  let html_body = opts.html_body;
+  if (html_body || orig.html) {
+    const note = html_body ?? (opts.comment ? `<p>${escapeHtml(opts.comment)}</p>` : "");
+    const originalHtml = orig.html || `<pre>${escapeHtml(orig.text)}</pre>`;
+    html_body =
+      `${note}<hr><p><b>---------- Forwarded message ----------</b><br>` +
+      `From: ${escapeHtml(orig.from)}<br>Date: ${escapeHtml(orig.date ?? "")}<br>` +
+      `Subject: ${escapeHtml(orig.subject)}<br>To: ${escapeHtml(orig.to)}</p>${originalHtml}`;
+  }
+  return sendMail(cfg, {
+    to: opts.to,
+    cc: opts.cc,
+    bcc: opts.bcc,
+    subject: fwdPrefix(orig.subject || "(no subject)"),
+    body,
+    html_body,
+    attachments: picked.map((a) => ({
+      filename: a.filename,
+      content_base64: bytesToB64(a.content),
+      content_type: a.mimeType,
+    })),
+  });
+}
+
+function escapeHtml(s: string): string {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+export async function getProfile(cfg: MailConfig, account: { id: string; label: string; email: string }) {
+  const folders = await listFolders(cfg);
+  const inbox = folders.find((f) => f.role === "inbox" || f.name.toUpperCase() === "INBOX");
+  return {
+    account: account.id,
+    label: account.label,
+    email: account.email,
+    display_name: cfg.send?.fromName,
+    sends_from: cfg.send?.from,
+    messages: inbox?.messages,
+    unread: inbox?.unread,
+    folders: folders.length,
+  };
+}
+
+export function listSendAs(cfg: MailConfig, account: { email: string }) {
+  const primary = cfg.send?.from || account.email;
+  const aliases = [...new Set([primary, account.email].filter(Boolean))];
+  return {
+    send_as: aliases.map((email, i) => ({
+      email,
+      display_name: i === 0 ? cfg.send?.fromName : undefined,
+      is_primary: i === 0,
+      verification_status: "accepted",
+    })),
+  };
 }

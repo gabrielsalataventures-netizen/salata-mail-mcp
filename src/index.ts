@@ -152,7 +152,7 @@ button[value=approve]{background:#1a1a1a;color:#fff;border-color:#1a1a1a}.err{co
 <h1>Allow ${name} to use your mail?</h1>
 <p>${origin} Access goes to <strong>${escape(details.redirectHost)}</strong>.</p>
 ${details.redirectIsLoopback ? '<p class="warn">This sends access to an app on a computer. Continue only if you just started signing in from it.</p>' : ""}
-<p>It can search and read mail in these accounts, and send from the ones marked. It can't delete, move or mark anything.</p>
+<p>It can search, read, draft, send, flag, move and delete mail in these accounts, and send from the ones marked. Confirm sending and deleting in the app before it happens.</p>
 <ul>${accounts.map((a) => `<li>${escape(a.label)} (${escape(a.email)})${a.send ? ", can send" : ""}</li>`).join("")}</ul>
 ${error ? `<p class="err">${escape(error)}</p>` : ""}
 <form method="post">
