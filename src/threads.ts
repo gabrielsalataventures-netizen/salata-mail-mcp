@@ -168,20 +168,32 @@ export async function getThread(
   const max = Math.min(Math.max(opts.max_chars ?? 50000, 1), 200000);
   let used = 0;
   const messages = [];
+  const skipped: { uid: number; folder: string; error: string }[] = [];
   for (const row of group) {
-    const msg = await readMessage(cfg, row.uid, row.folder);
-    const remain = Math.max(0, max - used);
-    let body = msg.body;
-    let truncated = !!msg.body_truncated;
-    if (body.length > remain) {
-      body = body.slice(0, remain);
-      truncated = true;
+    try {
+      const msg = await readMessage(cfg, row.uid, row.folder);
+      const remain = Math.max(0, max - used);
+      let body = msg.body;
+      let truncated = !!msg.body_truncated;
+      if (body.length > remain) {
+        body = body.slice(0, remain);
+        truncated = true;
+      }
+      used += body.length;
+      messages.push({ ...msg, body, ...(truncated ? { body_truncated: true } : {}) });
+    } catch (e) {
+      const error = e instanceof Error ? e.message : "Couldn't read this message";
+      const requested =
+        opts.uid !== undefined && row.uid === opts.uid && row.folder === (opts.folder || "INBOX");
+      if (requested) throw e instanceof Error ? e : new Error(error);
+      // Personal mail can share headers with a business thread. Hide it the same way read_message does.
+      if (/isn't to or from /.test(error)) continue;
+      skipped.push({ uid: row.uid, folder: row.folder, error });
     }
-    used += body.length;
-    messages.push({ ...msg, body, ...(truncated ? { body_truncated: true } : {}) });
   }
-  const id = normId(group[0].messageId) ?? threadKey(group[0]);
-  return { thread_id: id, message_count: messages.length, messages };
+  if (!messages.length) throw new Error("No thread matched that id");
+  const id = normId(messages[0].message_id) ?? threadKey(group[0]);
+  return { thread_id: id, message_count: messages.length, messages, ...(skipped.length ? { skipped } : {}) };
 }
 
 export async function getThreads(

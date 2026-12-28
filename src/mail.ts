@@ -341,6 +341,24 @@ async function parseVisible(cfg: MailConfig, m: FetchedMessage, uid: number, fol
   };
 }
 
+/** Refuse missing or domain-filtered messages before a mutating tool changes them. */
+export async function assertUidsVisible(cfg: MailConfig, c: ImapClient, uids: number[], folder: string) {
+  const fetched = await c.fetchHeaders(uids);
+  const byUid = new Map(fetched.map((f) => [f.uid, f]));
+  for (const uid of uids) {
+    const m = byUid.get(uid);
+    if (!m?.body) throw new Error(`No message with id ${uid} in ${folder}`);
+    const header = new Uint8Array(m.body.length + 2);
+    header.set(m.body);
+    header.set([13, 10], m.body.length);
+    const email = await PostalMime.parse(header);
+    const addrs = [...addrList(email.from as Addr), ...addrList(email.to as Addr[]), ...addrList(email.cc as Addr[])];
+    if (!inDomain(addrs, cfg.domain)) {
+      throw new Error(`Message ${uid} isn't to or from ${cfg.domain}, so this connector won't change it`);
+    }
+  }
+}
+
 export async function readMessage(cfg: MailConfig, uid: number, folder = "INBOX", opts: ReadOptions = {}) {
   validateUid(uid);
   folder = validateFolderName(folder);

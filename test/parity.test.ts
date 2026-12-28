@@ -200,6 +200,116 @@ describe("drafts", () => {
   });
 });
 
+describe("draft and thread regressions", () => {
+  it("keeps a long draft body through update and send", async () => {
+    const body = "A".repeat(60000);
+    const created = await call("create_draft", { to: ["ana@example.com"], subject: "Long", body });
+    const updated = await call("update_draft", { draft_id: created.json.draft_id, subject: "Longer" });
+    const got = await call("get_draft", { draft_id: updated.json.draft_id, max_chars: 200000 });
+    expect(got.json.body.length).toBe(60000);
+    await call("send_draft", { draft_id: updated.json.draft_id });
+    const parsed = await PostalMime.parse(smtp.mail.at(-1)!.data);
+    expect(parsed.text?.replace(/\s+/g, "").length).toBe(60000);
+  });
+
+  it("reads an HTML-only draft body and keeps reply References after update", async () => {
+    const html = await call("create_draft", {
+      to: ["ana@example.com"],
+      subject: "HTML only",
+      html_body: "<p>Hello from HTML</p>",
+    });
+    const gotHtml = await call("get_draft", { draft_id: html.json.draft_id });
+    expect(gotHtml.json.body).toContain("Hello from HTML");
+
+    const reply = await call("create_draft", {
+      to: ["client@example.com"],
+      body: "reply draft",
+      reply_to_uid: 101,
+    });
+    const updated = await call("update_draft", { draft_id: reply.json.draft_id, subject: "Re: Cotización para el pan" });
+    const raw = box.folders.Drafts.find((m) => m.uid === updated.json.uid)!.raw;
+    expect(raw).toMatch(/References:/i);
+    expect(raw).toContain("a1@example.com");
+    await call("delete_draft", { draft_id: html.json.draft_id });
+    await call("delete_draft", { draft_id: updated.json.draft_id });
+  });
+
+  it("saves draft attachments and reply headers in the Sent copy", async () => {
+    const created = await call("create_draft", {
+      to: ["client@example.com"],
+      body: "see attached",
+      reply_to_uid: 101,
+      attachments: [{ filename: "note.txt", content_base64: btoa("hello file"), content_type: "text/plain" }],
+    });
+    const before = box.folders["Sent Messages"].length;
+    await call("send_draft", { draft_id: created.json.draft_id });
+    const copy = box.folders["Sent Messages"][before];
+    const parsed = await PostalMime.parse(copy.raw);
+    expect(parsed.attachments?.[0]?.filename).toBe("note.txt");
+    expect(copy.raw).toMatch(/In-Reply-To:/i);
+    expect(copy.raw).toContain("a1@example.com");
+  });
+
+  it("does not fail a business thread because a personal message shares headers", async () => {
+    box.folders.INBOX.push(
+      msg(
+        1020,
+        {
+          From: "Bank <alerts@example.org>",
+          To: "personal.person@icloud.com",
+          Subject: "Re: Cotización para el pan",
+          "Message-ID": "<personal-thread@example.com>",
+          "In-Reply-To": "<a1@example.com>",
+          References: "<a1@example.com>",
+        },
+        "personal follow-up",
+      ),
+    );
+    const t = await call("get_thread", { uid: 101 });
+    expect(t.err).toBe(false);
+    expect(t.json.messages.map((m: { uid: number }) => m.uid)).not.toContain(1020);
+    expect(JSON.stringify(t.json)).not.toContain("personal follow-up");
+    const personal = await call("get_thread", { uid: 1020 });
+    expect(personal.err).toBe(true);
+  });
+
+  it("refuses to organize personal mail and can trash a whole thread", async () => {
+    const blocked = await call("mark_read", { uid: 102 });
+    expect(blocked.err).toBe(true);
+    expect(box.folders.INBOX.find((m) => m.uid === 102)?.flags.includes("\\Seen")).toBe(false);
+
+    box.folders.INBOX.push(
+      msg(
+        105,
+        {
+          From: "Ops <ops@example.com>",
+          To: "gabriel@salataventures.com",
+          Subject: "Thread trash root",
+          "Message-ID": "<trash-root@example.com>",
+        },
+        "root",
+      ),
+      msg(
+        106,
+        {
+          From: "Ops <ops@example.com>",
+          To: "gabriel@salataventures.com",
+          Subject: "Re: Thread trash root",
+          "Message-ID": "<trash-reply@example.com>",
+          "In-Reply-To": "<trash-root@example.com>",
+          References: "<trash-root@example.com>",
+        },
+        "reply",
+      ),
+    );
+    const trashed = await call("trash_thread", { uid: 105 });
+    expect(trashed.err).toBe(false);
+    expect(box.folders.INBOX.some((m) => m.uid === 105 || m.uid === 106)).toBe(false);
+    expect(box.folders["Deleted Messages"].some((m) => m.raw.includes("trash-root@example.com"))).toBe(true);
+    expect(box.folders["Deleted Messages"].some((m) => m.raw.includes("trash-reply@example.com"))).toBe(true);
+  });
+});
+
 describe("organization", () => {
   it("marks read, unread, starred and unstarred", async () => {
     expect((await call("mark_read", { uid: 101 })).json.changed).toBe(1);
@@ -223,21 +333,21 @@ describe("organization", () => {
     await call("archive_messages", { uid: archivedUid });
     expect(box.folders.Archive.length).toBeGreaterThan(0);
 
-    const trashUid = box.folders.INBOX[0].uid;
+    const trashUid = box.folders.INBOX.find((m) => m.raw.includes("salataventures.com"))!.uid;
     await call("trash_messages", { uid: trashUid });
     expect(box.folders["Deleted Messages"].some((m) => m.raw.includes("cotización") || m.uid)).toBe(true);
     const inTrash = box.folders["Deleted Messages"].at(-1)!.uid;
     await call("untrash_messages", { uid: inTrash });
     expect(box.folders.INBOX.length).toBeGreaterThan(0);
 
-    const spamUid = box.folders.INBOX[0].uid;
+    const spamUid = box.folders.INBOX.find((m) => m.raw.includes("salataventures.com"))!.uid;
     await call("mark_spam", { uid: spamUid });
     expect(box.folders.Junk.length).toBeGreaterThan(0);
     await call("unmark_spam", { uid: box.folders.Junk.at(-1)!.uid });
   });
 
   it("updates labels and refuses trashing through labels", async () => {
-    const uid = box.folders.INBOX[0].uid;
+    const uid = box.folders.INBOX.find((m) => m.raw.includes("salataventures.com"))!.uid;
     const r = await call("update_labels", { uid, add_label_ids: ["STARRED"], remove_label_ids: ["UNREAD"] });
     expect(r.err).toBe(false);
     const bad = await call("update_labels", { uid, add_label_ids: ["TRASH"] });

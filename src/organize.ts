@@ -3,7 +3,8 @@
  * UIDs are folder-specific, so every call names the folder the ids came from.
  */
 import { findRoleFolder, isProtectedFolder, uniqueUids, validateFolderName } from "./folders";
-import { MAX_ORGANIZE, MailConfig, listFolders, loadSpecialFolders, withWriteMailbox } from "./mail";
+import { MAX_ORGANIZE, MailConfig, assertUidsVisible, listFolders, loadSpecialFolders, withWriteMailbox } from "./mail";
+import { getThread } from "./threads";
 
 export interface OrganizeTarget {
   uid?: number;
@@ -20,6 +21,7 @@ async function apply(
   const uids = uniqueUids(target.uid, target.uids, MAX_ORGANIZE);
   await withWriteMailbox(cfg, async (c) => {
     await c.select(folder);
+    await assertUidsVisible(cfg, c, uids, folder);
     await fn(uids, folder, c);
   });
   return { folder, uids, changed: uids.length };
@@ -55,7 +57,12 @@ export async function moveMessages(cfg: MailConfig, target: OrganizeTarget & { d
 }
 
 async function roleMove(cfg: MailConfig, target: OrganizeTarget, role: "archive" | "trash" | "junk", fallback: string) {
-  const dest = await withWriteMailbox(cfg, async (c) => findRoleFolder(await loadSpecialFolders(c), role) ?? fallback);
+  const dest = await withWriteMailbox(cfg, async (c) => {
+    const found = findRoleFolder(await loadSpecialFolders(c), role);
+    if (found) return found;
+    await c.createFolder(fallback);
+    return fallback;
+  });
   return moveTo(cfg, target, dest);
 }
 
@@ -117,6 +124,7 @@ export async function updateLabels(
 
   await withWriteMailbox(cfg, async (c) => {
     await c.select(folder);
+    await assertUidsVisible(cfg, c, uids, folder);
     const gmail = c.capabilities.has("X-GM-EXT-1");
     if (remove.some((id) => id.toUpperCase() === "UNREAD") || add.some((id) => id.toUpperCase() === "SEEN")) {
       await c.uidStore(uids, "+FLAGS", ["\\Seen"]);
@@ -191,6 +199,33 @@ export async function deleteFolder(cfg: MailConfig, name: string) {
     await c.deleteFolder(folder);
   });
   return { deleted: true, folder };
+}
+
+async function applyToThread(
+  cfg: MailConfig,
+  opts: { thread_id?: string; uid?: number; folder?: string },
+  move: (cfg: MailConfig, target: OrganizeTarget) => Promise<unknown>,
+) {
+  const thread = await getThread(cfg, { ...opts, max_chars: 1 });
+  const byFolder = new Map<string, number[]>();
+  for (const msg of thread.messages) {
+    const list = byFolder.get(msg.folder) ?? [];
+    list.push(msg.uid);
+    byFolder.set(msg.folder, list);
+  }
+  const results = [];
+  for (const [folder, uids] of byFolder) {
+    results.push(await move(cfg, { folder, uids }));
+  }
+  return { thread_id: thread.thread_id, message_count: thread.message_count, results };
+}
+
+export async function trashThread(cfg: MailConfig, opts: { thread_id?: string; uid?: number; folder?: string }) {
+  return applyToThread(cfg, opts, trashMessages);
+}
+
+export async function markThreadSpam(cfg: MailConfig, opts: { thread_id?: string; uid?: number; folder?: string }) {
+  return applyToThread(cfg, opts, markSpam);
 }
 
 export async function listLabels(cfg: MailConfig) {

@@ -20,11 +20,13 @@ import {
   listLabels,
   markRead,
   markSpam,
+  markThreadSpam,
   markUnread,
   moveMessages,
   renameFolder,
   starMessage,
   trashMessages,
+  trashThread,
   unmarkSpam,
   unstarMessage,
   untrashMessages,
@@ -620,6 +622,22 @@ export function buildServer(accounts: MailAccount[], problems: string[] = []): M
   );
   mutate("unmark_spam", "Unmark spam", "Move messages from Junk/Spam back to INBOX, or to destination if given.", { destination: z.string().max(200).optional() }, MUTATES, (cfg, args) =>
     unmarkSpam(cfg, args as { uid?: number; uids?: number[]; folder?: string; destination?: string }),
+  );
+  mutate(
+    "trash_thread",
+    "Trash a thread",
+    "Move every visible message in a thread to Trash. Pass thread_id or uid of any message in the thread. Confirm with the user first.",
+    { thread_id: z.string().max(998).optional().describe("Thread id: a Message-ID from search or get_thread") },
+    DELETES,
+    (cfg, args) => trashThread(cfg, args as { thread_id?: string; uid?: number; folder?: string }),
+  );
+  mutate(
+    "mark_thread_spam",
+    "Mark a thread as spam",
+    "Move every visible message in a thread to Junk/Spam. Pass thread_id or uid of any message in the thread.",
+    { thread_id: z.string().max(998).optional().describe("Thread id: a Message-ID from search or get_thread") },
+    DELETES,
+    (cfg, args) => markThreadSpam(cfg, args as { thread_id?: string; uid?: number; folder?: string }),
   );
   mutate(
     "update_labels",

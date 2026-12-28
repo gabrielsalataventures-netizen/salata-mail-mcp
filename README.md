@@ -198,6 +198,7 @@ connector tools this approximates.
 | `delete_label` | `delete_folder`, `delete_label` | User folders only |
 | `list_filters` | — | No standard IMAP filter API |
 | `apply_sensitive_message_label` | `trash_messages`, `mark_spam` | Same mailbox moves |
+| `apply_sensitive_thread_label` | `trash_thread`, `mark_thread_spam` | Moves every visible message in the thread |
 
 Special-use folders are detected from IMAP `SPECIAL-USE` / LIST flags, then
 from provider names: iCloud (`Sent Messages`, `Drafts`, `Deleted Messages`,
