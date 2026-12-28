@@ -1,16 +1,17 @@
 /**
- * A small, read-only IMAP client.
+ * A small IMAP client.
  *
- * It only ever sends: LOGIN, CAPABILITY, LIST, EXAMINE (read-only select),
- * UID SEARCH, UID FETCH with BODY.PEEK (never marks mail as read), and LOGOUT.
- * There is deliberately no code path that sends STORE, COPY, MOVE, EXPUNGE,
- * DELETE, CREATE, RENAME or SELECT (read-write).
+ * By default it is read-only: LOGIN, CAPABILITY, LIST, STATUS, EXAMINE
+ * (read-only select), UID SEARCH, UID FETCH with BODY.PEEK (never marks mail
+ * as read), and LOGOUT. Reading tools always use this default client.
  *
- * One narrow exception: a client made with `appendFolder` may APPEND a new
- * message to that one folder (the Sent folder), so a copy of mail the connector
- * just sent is saved the way a normal mail app saves it. It still can't change,
- * move or delete anything that's already in the mailbox, and every other client
- * (all the reading tools) is made without it.
+ * A client made with `appendFolder` may APPEND a new message to that one
+ * folder (the Sent folder), so a copy of mail the connector just sent is
+ * saved the way a normal mail app saves it.
+ *
+ * A client made with `write: true` may also SELECT, STORE, COPY, MOVE,
+ * EXPUNGE, APPEND, CREATE, RENAME and DELETE. Mutating tools use that mode.
+ * Folder names and UIDs are validated before they reach the wire.
  */
 
 export interface ByteStream {
@@ -30,15 +31,31 @@ export interface ImapResponse {
   literals: Uint8Array[];
 }
 
-const ALLOWED_COMMANDS = new Set([
+const READ_COMMANDS = new Set([
   "CAPABILITY",
   "LOGIN",
   "LIST",
+  "STATUS",
   "EXAMINE",
   "UID SEARCH",
   "UID FETCH",
   "LOGOUT",
   "NOOP",
+]);
+
+const WRITE_COMMANDS = new Set([
+  ...READ_COMMANDS,
+  "SELECT",
+  "UID STORE",
+  "UID COPY",
+  "UID MOVE",
+  "EXPUNGE",
+  "UID EXPUNGE",
+  "APPEND",
+  "CREATE",
+  "DELETE",
+  "RENAME",
+  "CLOSE",
 ]);
 
 const encoder = new TextEncoder();
@@ -126,11 +143,14 @@ export class ImapClient {
   private stream!: ByteStream;
   private tagCounter = 0;
   capabilities = new Set<string>();
+  lastTagged = "";
 
   private appendFolder?: string;
+  private write: boolean;
 
-  constructor(private connector: Connector, private timeoutMs = 20000, opts: { appendFolder?: string } = {}) {
+  constructor(private connector: Connector, private timeoutMs = 20000, opts: { appendFolder?: string; write?: boolean } = {}) {
     this.appendFolder = opts.appendFolder?.trim() || undefined;
+    this.write = opts.write === true;
   }
 
   async connect(): Promise<void> {
@@ -190,10 +210,14 @@ export class ImapClient {
   async command(name: string, args: Arg[] = [], opts: { secret?: boolean } = {}): Promise<ImapResponse[]> {
     if (name === "APPEND") {
       const target = args[0];
-      if (!this.appendFolder || typeof target === "string" || !("str" in target) || target.str !== encodeMailboxName(this.appendFolder)) {
+      const folder = typeof target !== "string" && target && "str" in target ? target.str : null;
+      const sentOk = !!this.appendFolder && folder === encodeMailboxName(this.appendFolder);
+      if (!this.write && !sentOk) {
         throw new ImapError("Command APPEND is not allowed (read-only client)");
       }
-    } else if (!ALLOWED_COMMANDS.has(name)) {
+    } else if (this.write) {
+      if (!WRITE_COMMANDS.has(name)) throw new ImapError(`Command ${name} is not allowed`);
+    } else if (!READ_COMMANDS.has(name)) {
       throw new ImapError(`Command ${name} is not allowed (read-only client)`);
     }
     const tag = `A${++this.tagCounter}`;
@@ -235,6 +259,7 @@ export class ImapClient {
     for (;;) {
       const r = await this.withTimeout(this.readResponse(), "waiting for the mail server");
       if (r.tag === tag) {
+        this.lastTagged = r.text;
         if (/^OK\b/i.test(r.text)) return untagged;
         throw this.failure(name, r, opts.secret);
       }
@@ -263,24 +288,67 @@ export class ImapClient {
       if (m) m[1].split(/\s+/).forEach((c) => this.capabilities.add(c.toUpperCase()));
     }
     await this.command("LOGIN", [{ str: user }, { str: password }], { secret: true });
+    try {
+      const after = await this.command("CAPABILITY");
+      for (const r of after) {
+        const m = /^CAPABILITY (.*)$/i.exec(r.text);
+        if (m) m[1].split(/\s+/).forEach((c) => this.capabilities.add(c.toUpperCase()));
+      }
+    } catch {
+      /* keep the pre-login capabilities */
+    }
   }
 
   async listFolders(): Promise<{ name: string; flags: string[] }[]> {
-    const res = await this.command("LIST", ['""', '"*"']);
-    const out: { name: string; flags: string[] }[] = [];
-    for (const r of res) {
-      const m = /^LIST \(([^)]*)\) (?:"[^"]*"|NIL) (.*)$/i.exec(r.text);
-      if (!m) continue;
-      const flags = m[1].split(/\s+/).filter(Boolean);
-      if (flags.some((f) => f.toLowerCase() === "\\noselect")) continue;
-      out.push({ name: decodeMailboxName(parseAstring(m[2], r.literals)), flags });
+    const parse = (res: ImapResponse[]) => {
+      const out: { name: string; flags: string[] }[] = [];
+      for (const r of res) {
+        const m = /^LIST \(([^)]*)\) (?:"[^"]*"|NIL) (.*)$/i.exec(r.text);
+        if (!m) continue;
+        const flags = m[1].split(/\s+/).filter(Boolean);
+        if (flags.some((f) => f.toLowerCase() === "\\noselect")) continue;
+        out.push({ name: decodeMailboxName(parseAstring(m[2], r.literals)), flags });
+      }
+      return out;
+    };
+    if (this.capabilities.has("SPECIAL-USE") || this.capabilities.has("LIST-EXTENDED")) {
+      try {
+        return parse(await this.command("LIST", ['""', '"*"', "RETURN", "(SPECIAL-USE)"]));
+      } catch {
+        /* fall through to a plain LIST */
+      }
     }
-    return out;
+    return parse(await this.command("LIST", ['""', '"*"']));
+  }
+
+  /** Folder totals. Read-only. */
+  async status(folder: string): Promise<{ messages: number; unseen: number }> {
+    const res = await this.command("STATUS", [{ str: encodeMailboxName(folder) }, "(MESSAGES UNSEEN)"]);
+    let messages = 0;
+    let unseen = 0;
+    for (const r of res) {
+      const m = /^STATUS\s+(?:"(?:[^"\\]|\\.)*"|[^\s]+)\s+\((.*)\)$/i.exec(r.text);
+      if (!m) continue;
+      const messagesM = /\bMESSAGES\s+(\d+)/i.exec(m[1]);
+      const unseenM = /\bUNSEEN\s+(\d+)/i.exec(m[1]);
+      if (messagesM) messages = Number(messagesM[1]);
+      if (unseenM) unseen = Number(unseenM[1]);
+    }
+    return { messages, unseen };
   }
 
   /** Open a folder read-only. Returns the message count. */
   async examine(folder: string): Promise<number> {
-    const res = await this.command("EXAMINE", [{ str: encodeMailboxName(folder) }]);
+    return this.openFolder("EXAMINE", folder);
+  }
+
+  /** Open a folder read-write. Only on a write client. */
+  async select(folder: string): Promise<number> {
+    return this.openFolder("SELECT", folder);
+  }
+
+  private async openFolder(cmd: "EXAMINE" | "SELECT", folder: string): Promise<number> {
+    const res = await this.command(cmd, [{ str: encodeMailboxName(folder) }]);
     let exists = 0;
     for (const r of res) {
       const m = /^(\d+) EXISTS/i.exec(r.text);
@@ -312,7 +380,7 @@ export class ImapClient {
     if (!uids.length) return [];
     const res = await this.command("UID FETCH", [
       uids.join(","),
-      "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO)])",
+      "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO CC BCC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES CONTENT-TYPE)])",
     ]);
     return res.map(parseFetch).filter((m): m is FetchedMessage => m !== null);
   }
@@ -339,6 +407,77 @@ export class ImapClient {
       throw new ImapError("Command APPEND is not allowed (read-only client)");
     }
     await this.command("APPEND", [{ str: encodeMailboxName(folder) }, "(\\Seen)", { bytes: raw }]);
+  }
+
+  /** APPEND a message. Write clients may append to any folder; Sent-copy clients only to their folder. */
+  async append(folder: string, raw: Uint8Array, flags: string[] = []): Promise<number | null> {
+    const flagList = flags.length ? `(${flags.join(" ")})` : "()";
+    await this.command("APPEND", [{ str: encodeMailboxName(folder) }, flagList, { bytes: raw }]);
+    const m = /\[APPENDUID\s+\d+\s+(\d+)\]/i.exec(this.lastTagged);
+    return m ? Number(m[1]) : null;
+  }
+
+  async uidStore(uids: number[], op: "+FLAGS" | "-FLAGS" | "FLAGS" | "+X-GM-LABELS" | "-X-GM-LABELS", flags: string[]): Promise<void> {
+    if (!uids.length) return;
+    await this.command("UID STORE", [uids.join(","), op, `(${flags.join(" ")})`]);
+  }
+
+  async uidCopy(uids: number[], folder: string): Promise<void> {
+    if (!uids.length) return;
+    await this.command("UID COPY", [uids.join(","), { str: encodeMailboxName(folder) }]);
+  }
+
+  async uidMove(uids: number[], folder: string): Promise<void> {
+    if (!uids.length) return;
+    if (this.capabilities.has("MOVE")) {
+      await this.command("UID MOVE", [uids.join(","), { str: encodeMailboxName(folder) }]);
+      return;
+    }
+    await this.uidCopy(uids, folder);
+    await this.uidStore(uids, "+FLAGS", ["\\Deleted"]);
+    await this.expungeUids(uids);
+  }
+
+  async expungeUids(uids: number[]): Promise<void> {
+    if (!uids.length) return;
+    if (this.capabilities.has("UIDPLUS")) {
+      await this.command("UID EXPUNGE", [uids.join(",")]);
+      return;
+    }
+    await this.command("EXPUNGE");
+  }
+
+  async createFolder(folder: string): Promise<void> {
+    await this.command("CREATE", [{ str: encodeMailboxName(folder) }]);
+  }
+
+  async deleteFolder(folder: string): Promise<void> {
+    await this.command("DELETE", [{ str: encodeMailboxName(folder) }]);
+  }
+
+  async renameFolder(from: string, to: string): Promise<void> {
+    await this.command("RENAME", [{ str: encodeMailboxName(from) }, { str: encodeMailboxName(to) }]);
+  }
+
+  /** Fetch BODYSTRUCTURE for attachment detection. Does not mark as read. */
+  async fetchStructures(uids: number[]): Promise<{ uid: number; structure: string }[]> {
+    if (!uids.length) return [];
+    const res = await this.command("UID FETCH", [uids.join(","), "(UID BODYSTRUCTURE)"]);
+    const out: { uid: number; structure: string }[] = [];
+    for (const r of res) {
+      if (r.tag !== "*") continue;
+      const uid = /\bUID (\d+)/i.exec(r.text);
+      const st = /\bBODYSTRUCTURE\s+(.*)$/i.exec(r.text);
+      if (uid && st) out.push({ uid: Number(uid[1]), structure: st[1] });
+    }
+    return out;
+  }
+
+  /** Fetch flags for UIDs. Does not mark as read. */
+  async fetchFlags(uids: number[]): Promise<{ uid: number; flags: string[] }[]> {
+    if (!uids.length) return [];
+    const res = await this.command("UID FETCH", [uids.join(","), "(UID FLAGS)"]);
+    return res.map(parseFetch).filter((m): m is FetchedMessage => m !== null).map((m) => ({ uid: m.uid, flags: m.flags }));
   }
 
   async logout() {

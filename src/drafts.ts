@@ -1,0 +1,320 @@
+/**
+ * Drafts live in the account's Drafts folder. IMAP has no draft ids, so the
+ * draft uid is the id. Updating a draft appends a new message and deletes the old one.
+ */
+import PostalMime from "postal-mime";
+import { composeMessage, parseAddress, splitMessageIds } from "./compose";
+import { findRoleFolder, validateUid } from "./folders";
+import {
+  MailConfig,
+  loadSpecialFolders,
+  parseAttachments,
+  readOriginal,
+  withMailbox,
+  withWriteMailbox,
+  type AttachmentInput,
+} from "./mail";
+import { SmtpClient, smtpUsernames } from "./smtp";
+
+export interface DraftInput {
+  to?: string[];
+  cc?: string[];
+  bcc?: string[];
+  subject?: string;
+  body?: string;
+  html_body?: string;
+  attachments?: AttachmentInput[];
+  reply_to_uid?: number;
+  reply_to_folder?: string;
+  in_reply_to?: string;
+}
+
+async function draftsFolder(cfg: MailConfig): Promise<string> {
+  return withMailbox(cfg, async (c) => {
+    const folders = await loadSpecialFolders(c);
+    const name = findRoleFolder(folders, "drafts");
+    if (!name) throw new Error('No Drafts folder found. Create a folder named "Drafts" or use a provider that has one.');
+    return name;
+  });
+}
+
+function asList(v: string[] | undefined): string[] {
+  return v ?? [];
+}
+
+async function threading(cfg: MailConfig, opts: DraftInput) {
+  let subject = opts.subject?.trim() ?? "";
+  let inReplyTo = opts.in_reply_to?.trim() || undefined;
+  let references: string[] = [];
+  if (opts.reply_to_uid !== undefined) {
+    const orig = await readOriginal(cfg, opts.reply_to_uid, opts.reply_to_folder || "INBOX");
+    if (!orig.messageId) throw new Error(`Message ${opts.reply_to_uid} has no Message-ID, so a reply can't be threaded`);
+    inReplyTo = orig.messageId;
+    references = [...splitMessageIds(orig.references), ...(orig.inReplyTo ? splitMessageIds(orig.inReplyTo) : [])];
+    if (!subject) subject = /^\s*re:/i.test(orig.subject) ? orig.subject : `Re: ${orig.subject}`;
+  }
+  return { subject, inReplyTo, references };
+}
+
+function requireSend(cfg: MailConfig) {
+  if (!cfg.send) throw new Error("Sending isn't switched on for this connector (SEND_FROM isn't set)");
+  return cfg.send;
+}
+
+async function buildDraftRaw(cfg: MailConfig, opts: DraftInput, keep?: { messageId?: string }) {
+  const send = requireSend(cfg);
+  const from = parseAddress(send.fromName ? `${send.fromName} <${send.from}>` : send.from, "from");
+  const to = asList(opts.to).map((a) => parseAddress(a, "to"));
+  const cc = asList(opts.cc).map((a) => parseAddress(a, "cc"));
+  const bcc = asList(opts.bcc).map((a) => parseAddress(a, "bcc"));
+  const thread = await threading(cfg, opts);
+  const attachments = parseAttachments(opts.attachments);
+  return composeMessage({
+    from,
+    to,
+    cc,
+    bcc,
+    subject: thread.subject,
+    body: opts.body ?? "",
+    htmlBody: opts.html_body,
+    attachments,
+    inReplyTo: thread.inReplyTo,
+    references: thread.references,
+    messageId: keep?.messageId,
+    draft: true,
+  });
+}
+
+export async function createDraft(cfg: MailConfig, opts: DraftInput) {
+  const folder = await draftsFolder(cfg);
+  const { raw, messageId } = await buildDraftRaw(cfg, opts);
+  const uid = await withWriteMailbox(cfg, async (c) => {
+    const appended = await c.append(folder, new TextEncoder().encode(raw), ["\\Draft", "\\Seen"]);
+    if (appended) return appended;
+    await c.examine(folder);
+    const found = await c.search(["HEADER", "Message-ID", { str: messageId.replace(/^<|>$/g, "") }]);
+    if (!found.length) throw new Error("The draft was saved but its id couldn't be read back");
+    return found[found.length - 1];
+  });
+  return { draft_id: String(uid), uid, folder, message_id: messageId };
+}
+
+async function fetchDraft(cfg: MailConfig, uid: number, folder: string) {
+  return withMailbox(cfg, async (c) => {
+    await c.examine(folder);
+    const m = await c.fetchRaw(uid, 12 * 1024 * 1024);
+    if (!m || !m.body) throw new Error(`No draft with id ${uid} in ${folder}`);
+    const email = await PostalMime.parse(m.body);
+    return { m, email, raw: m.body };
+  });
+}
+
+function addrStrings(list: { name?: string; address?: string }[] | undefined): string[] {
+  return (list ?? []).map((a) => (a.name && a.address ? `${a.name} <${a.address}>` : a.address || "")).filter(Boolean);
+}
+
+export async function getDraft(cfg: MailConfig, draftId: string | number, opts: { maxChars?: number } = {}) {
+  const uid = validateUid(Number(draftId), "draft_id");
+  const folder = await draftsFolder(cfg);
+  const { m, email } = await fetchDraft(cfg, uid, folder);
+  const max = Math.min(Math.max(opts.maxChars ?? 50000, 1), 200000);
+  let body = email.text?.trim() || "";
+  const truncated = body.length > max;
+  if (truncated) body = body.slice(0, max);
+  return {
+    draft_id: String(uid),
+    uid,
+    folder,
+    to: addrStrings(email.to as { name?: string; address?: string }[]),
+    cc: addrStrings(email.cc as { name?: string; address?: string }[]),
+    bcc: addrStrings(email.bcc as { name?: string; address?: string }[]),
+    subject: email.subject ?? "",
+    body,
+    html_body: email.html || undefined,
+    message_id: email.messageId,
+    in_reply_to: email.inReplyTo,
+    attachments: (email.attachments ?? [])
+      .filter((a) => a.disposition !== "inline" || a.filename)
+      .map((a, index) => ({ index, name: a.filename ?? "(unnamed)", type: a.mimeType })),
+    unread: !m.flags.some((f) => f.toLowerCase() === "\\seen"),
+    ...(truncated ? { body_truncated: true } : {}),
+  };
+}
+
+export async function listDrafts(cfg: MailConfig, opts: { maxResults?: number; pageToken?: string; query?: string } = {}) {
+  const folder = await draftsFolder(cfg);
+  const limit = Math.min(Math.max(opts.maxResults ?? 10, 1), 25);
+  const offset = opts.pageToken ? Number(opts.pageToken) : 0;
+  if (!Number.isInteger(offset) || offset < 0) throw new Error("page_token must be a next_page_token from a previous list_drafts call");
+  return withMailbox(cfg, async (c) => {
+    await c.examine(folder);
+    const criteria = opts.query?.trim() ? (["TEXT", { str: opts.query.trim() }] as const) : (["ALL"] as const);
+    const uids = (await c.search([...criteria])).slice().reverse();
+    const slice = uids.slice(offset, offset + limit);
+    const fetched = await c.fetchHeaders(slice);
+    const byUid = new Map(fetched.map((f) => [f.uid, f]));
+    const drafts = [];
+    for (const uid of slice) {
+      const f = byUid.get(uid);
+      if (!f?.body) continue;
+      const header = new Uint8Array(f.body.length + 2);
+      header.set(f.body);
+      header.set([13, 10], f.body.length);
+      const email = await PostalMime.parse(header);
+      drafts.push({
+        draft_id: String(uid),
+        uid,
+        folder,
+        to: email.to ? (Array.isArray(email.to) ? email.to : [email.to]).map((a: { address?: string }) => a.address).filter(Boolean).join(", ") : "",
+        subject: email.subject ?? "",
+        date: email.date ? new Date(email.date).toISOString() : f.internalDate ?? null,
+      });
+    }
+    const next = offset + slice.length;
+    return {
+      folder,
+      drafts,
+      returned: drafts.length,
+      ...(next < uids.length ? { next_page_token: String(next) } : {}),
+    };
+  });
+}
+
+export async function updateDraft(cfg: MailConfig, draftId: string | number, patch: DraftInput) {
+  const uid = validateUid(Number(draftId), "draft_id");
+  const folder = await draftsFolder(cfg);
+  const current = await getDraft(cfg, uid);
+  const { email } = await fetchDraft(cfg, uid, folder);
+  const merged: DraftInput = {
+    to: patch.to ?? current.to,
+    cc: patch.cc ?? current.cc,
+    bcc: patch.bcc ?? current.bcc,
+    subject: patch.subject ?? current.subject,
+    body: patch.body ?? current.body,
+    html_body: patch.html_body ?? current.html_body,
+    reply_to_uid: patch.reply_to_uid,
+    reply_to_folder: patch.reply_to_folder,
+    in_reply_to: patch.in_reply_to ?? current.in_reply_to,
+    attachments:
+      patch.attachments ??
+      (email.attachments ?? [])
+        .filter((a) => a.disposition !== "inline" || a.filename)
+        .map((a) => {
+          const bytes =
+            a.content instanceof ArrayBuffer
+              ? new Uint8Array(a.content)
+              : ArrayBuffer.isView(a.content)
+                ? new Uint8Array(a.content.buffer, a.content.byteOffset, a.content.byteLength)
+                : new TextEncoder().encode(String(a.content ?? ""));
+          let bin = "";
+          for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+          return { filename: a.filename ?? undefined, content_base64: btoa(bin), content_type: a.mimeType };
+        }),
+  };
+  if (patch.cc && patch.cc.length === 1 && patch.cc[0] === "") merged.cc = [];
+  if (patch.bcc && patch.bcc.length === 1 && patch.bcc[0] === "") merged.bcc = [];
+  const created = await createDraft(cfg, merged);
+  await deleteDraft(cfg, uid);
+  return { ...created, replaced_uid: uid };
+}
+
+export async function deleteDraft(cfg: MailConfig, draftId: string | number) {
+  const uid = validateUid(Number(draftId), "draft_id");
+  const folder = await draftsFolder(cfg);
+  await withWriteMailbox(cfg, async (c) => {
+    await c.select(folder);
+    const flags = await c.fetchFlags([uid]);
+    if (!flags.length) throw new Error(`No draft with id ${uid} in ${folder}`);
+    await c.uidStore([uid], "+FLAGS", ["\\Deleted"]);
+    await c.expungeUids([uid]);
+  });
+  return { deleted: true, draft_id: String(uid), uid, folder };
+}
+
+export async function sendDraft(cfg: MailConfig, draftId: string | number) {
+  const send = requireSend(cfg);
+  const uid = validateUid(Number(draftId), "draft_id");
+  const folder = await draftsFolder(cfg);
+  const draft = await getDraft(cfg, uid);
+  if (!draft.to.length) throw new Error("This draft has no recipients in to");
+  // Rebuild so the outbound copy hides Bcc, while SMTP still delivers to those addresses.
+  const rebuilt = await buildDraftRaw(
+    cfg,
+    {
+      to: draft.to,
+      cc: draft.cc,
+      bcc: draft.bcc,
+      subject: draft.subject,
+      body: draft.body,
+      html_body: draft.html_body,
+      in_reply_to: draft.in_reply_to,
+      attachments: draft.attachments.length
+        ? (await getDraftAttachments(cfg, uid, folder))
+        : undefined,
+    },
+    { messageId: draft.message_id },
+  );
+  const from = parseAddress(send.fromName ? `${send.fromName} <${send.from}>` : send.from, "from");
+  const recipients = [...draft.to, ...draft.cc, ...draft.bcc].map((a) => parseAddress(a).address.toLowerCase());
+  const client = new SmtpClient({
+    connector: send.smtpConnector,
+    usernames: send.icloudUsernameFallback !== false ? smtpUsernames(cfg.username, send.smtpUsername) : [send.smtpUsername?.trim() || cfg.username],
+    password: cfg.password,
+    heloName: send.heloName?.trim() || "[127.0.0.1]",
+    allowPlaintext: send.allowPlaintext,
+    implicitTls: send.implicitTls,
+  });
+  let result: Awaited<ReturnType<SmtpClient["sendMessage"]>>;
+  try {
+    await client.connect();
+    await client.login();
+    result = await client.sendMessage(from.address, [...new Set(recipients)], rebuilt.raw);
+  } finally {
+    await client.quit();
+  }
+  const sentFolder = send.sentFolder?.trim();
+  if (sentFolder) {
+    try {
+      const copy = composeMessage({
+        from,
+        to: draft.to.map((a) => parseAddress(a, "to")),
+        cc: draft.cc.map((a) => parseAddress(a, "cc")),
+        bcc: draft.bcc.map((a) => parseAddress(a, "bcc")),
+        subject: draft.subject,
+        body: draft.body,
+        htmlBody: draft.html_body,
+        messageId: rebuilt.messageId,
+        bccHeader: true,
+        draft: true,
+      });
+      await withWriteMailbox(cfg, (c) => c.append(sentFolder, new TextEncoder().encode(copy.raw), ["\\Seen"]));
+    } catch {
+      /* best-effort Sent copy */
+    }
+  }
+  await deleteDraft(cfg, uid);
+  return {
+    sent: true,
+    draft_id: String(uid),
+    message_id: rebuilt.messageId,
+    accepted: result.accepted,
+    ...(result.rejected.length ? { rejected: result.rejected } : {}),
+  };
+}
+
+async function getDraftAttachments(cfg: MailConfig, uid: number, folder: string): Promise<AttachmentInput[]> {
+  const { email } = await fetchDraft(cfg, uid, folder);
+  return (email.attachments ?? [])
+    .filter((a) => a.disposition !== "inline" || a.filename)
+    .map((a) => {
+      const bytes =
+        a.content instanceof ArrayBuffer
+          ? new Uint8Array(a.content)
+          : ArrayBuffer.isView(a.content)
+            ? new Uint8Array(a.content.buffer, a.content.byteOffset, a.content.byteLength)
+            : new TextEncoder().encode(String(a.content ?? ""));
+      let bin = "";
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return { filename: a.filename ?? undefined, content_base64: btoa(bin), content_type: a.mimeType };
+    });
+}

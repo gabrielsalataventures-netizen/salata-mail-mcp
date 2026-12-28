@@ -1,37 +1,50 @@
 # Salata Mail connector
 
-Version 3 can use several mail accounts at once: your salataventures.com iCloud
-mailbox plus Gmail, iCloud, Yahoo, AOL, Fastmail or any other IMAP account.
-See "More accounts" below.
+Version 4 keeps the original five tools (`list_accounts`, `list_folders`,
+`search_mail`, `read_message`, `send_mail`) and adds Gmail-connector-style
+drafts, forwarding, batch reads, threads, attachments, flags, folders and
+richer search over IMAP/SMTP. It can use several mail accounts at once: your
+salataventures.com iCloud mailbox plus Gmail, iCloud, Yahoo, AOL, Fastmail or
+any other IMAP account. See "More accounts" below.
 
-Lets Claude (including Claude Duet on your phone) and Grok search, read and send
-salataventures.com mail through your iCloud mailbox. It runs on your own
-Cloudflare account as a small Worker and connects to iCloud Mail
+Lets Claude (including Claude Duet on your phone) and Grok search, read, draft,
+organize and send salataventures.com mail through your iCloud mailbox. It runs
+on your own Cloudflare account as a small Worker and connects to iCloud Mail
 (imap.mail.me.com port 993 to read, smtp.mail.me.com port 587 to send, both
 encrypted).
 
 ## What it can and can't do
 
-- **Can:** list folders, search mail (by words, sender, recipient, subject, dates,
-  unread), and read one message with its attachment names.
-- **Can send:** plain-text mail and threaded replies from gabriel@salataventures.com
-  (the `send_mail` tool). It sends the moment it's called and can't be recalled, so
-  the tool tells the AI to send only what you've approved, and marks itself so apps
-  like Claude ask before using it. Up to 25 recipients, no attachments or HTML.
-  To change the address, edit `SEND_FROM` in `wrangler.jsonc`; set it to `""` to
-  switch sending off.
+- **Can:** list folders (with special-use roles and counts), search mail (by
+  words, sender, recipient, cc, bcc, subject, dates, unread/read, starred,
+  attachments, Message-ID), read one message or up to 20 at once, fetch
+  attachment bytes, and rebuild threads from Message-ID headers.
+- **Can send:** plain-text or HTML mail, attachments, threaded replies and
+  forwards from gabriel@salataventures.com (`send_mail`, `forward_message`,
+  `send_draft`). Sending happens the moment the tool is called and can't be
+  recalled, so the tool tells the AI to send only what you've approved, and
+  marks itself so apps like Claude ask before using it. Up to 25 recipients
+  and 25 MB of attachments. To change the address, edit `SEND_FROM` in
+  `wrangler.jsonc`; set it to `""` to switch sending off.
+- **Drafts:** create, list, read, update, send and delete drafts in the
+  account's Drafts folder. Updating a draft saves a new copy and removes the
+  old one, because IMAP has no in-place edit.
+- **Can organize:** mark read/unread, star, move, archive, trash, restore,
+  mark spam, and create or rename user folders. System folders (INBOX, Sent,
+  Drafts, Trash, Junk/Spam, Archive) cannot be renamed or deleted.
 - **Keeps a copy of what it sends:** each sent message is saved in Sent Messages,
   marked as read, the way Apple Mail does (Bcc line included in your copy only).
-  This is the one thing the connector writes to the mailbox: it can only add a new
-  message to that one folder. Set `SENT_FOLDER` to `""` to switch it off.
+  Set `SENT_FOLDER` to `""` to switch it off.
 - **Shows why mail went to Junk:** `read_message` with `delivery_headers: true`
   returns the delivery and spam-check headers (DKIM, SPF, DMARC results, spam
   scores, Received lines).
-- **Can't:** move, delete, flag or mark as read. Those commands don't exist in the
-  code, and the mail client refuses any command outside its read-only list (the
-  only exception is adding the sent copy to the Sent folder). Folders
-  are opened read-only and messages are fetched with "peek", so reading never marks
-  them as read.
+- **Reading stays read-only:** search and read tools still open folders with
+  EXAMINE and fetch with BODY.PEEK, so looking at mail never marks it as read.
+  Mutating tools use a separate write-capable IMAP client.
+- **Gmail-only gaps:** server-side filter rules (`list_filters`), label hex
+  colors and visibility, and Gmail's full query grammar have no standard IMAP
+  equivalent. Search uses structured IMAP filters instead. User labels map to
+  folders or IMAP keywords, plus Gmail `X-GM-LABELS` when the server offers it.
 - **Only business mail:** it returns mail sent to, copied to, or sent from a
   salataventures.com address. Your personal iCloud mail in the same mailbox is
   filtered out, and asking for a personal message by its id is refused. Change
@@ -146,6 +159,51 @@ To see why a message landed in Junk, ask your AI to read it with delivery header
   "ask" so you see each message before it goes.
 - Headers are checked for line breaks and addresses are validated, so an email
   can't be tricked into adding hidden recipients.
+- Trash, spam, draft delete and folder delete are marked destructive so apps
+  ask first. Confirm those with the user, and leave receipts and travel mail
+  out of bulk trash unless they asked to remove them.
+
+## Gmail connector parity
+
+Inbox Wish keeps its original tool names. Gmail names in parentheses are the
+connector tools this approximates.
+
+| Gmail connector | Inbox Wish | Notes |
+| --- | --- | --- |
+| `get_me` | `get_profile`, `get_me` | Email, display name, Inbox counts |
+| `list_send_as` | `list_send_as` | Primary address; IMAP has no Gmail alias list |
+| `list_labels` | `list_folders`, `list_labels` | Folders plus UNREAD/STARRED system flags |
+| `search_emails` | `search_mail` | Structured filters, not Gmail query grammar |
+| `read_email` | `read_message` | Same uid + folder model |
+| `read_emails` | `read_messages` | Up to 20 unique uids |
+| `get_thread` / `get_threads` | `get_thread` / `get_threads` | Built from Message-ID / In-Reply-To / References |
+| attachment download | `read_attachment` | Base64, plus text for text files; 5 MB cap |
+| `create_draft` | `create_draft` | Stored in Drafts; id is the IMAP uid |
+| `list_drafts` | `list_drafts` | Newest first, `page_token` pagination |
+| `get_draft` | `get_draft` | |
+| `update_draft` | `update_draft` | APPEND new + delete old; returns the new uid |
+| `delete_draft` | `delete_draft` | Permanent |
+| `send_draft` | `send_draft` | SMTP send, Sent copy, remove from Drafts |
+| `send_email` | `send_mail` | Adds optional `html_body` and attachments |
+| `forward` | `forward_message` | Optional note and original attachments |
+| `trash_email` | `trash_messages` | Move to `\Trash` / Deleted Messages |
+| `untrash_email` | `untrash_messages` | Restore to INBOX or a named folder |
+| `mark_email_spam` | `mark_spam` | Move to `\Junk` |
+| `unmark_email_spam` | `unmark_spam` | Restore to INBOX |
+| `update_email_labels` | `update_labels`, `update_message_flags` | Flags, folder moves, keywords, X-GM-LABELS |
+| mark read / star | `mark_read`, `mark_unread`, `star_message`, `unstar_message` | `\Seen` and `\Flagged` |
+| archive | `archive_messages`, `move_messages` | Archive / All Mail / any folder |
+| `create_label` | `create_folder`, `create_label` | Creates an IMAP folder |
+| `update_label` | `rename_folder`, `update_label` | Rename only; colors are Gmail-only |
+| `delete_label` | `delete_folder`, `delete_label` | User folders only |
+| `list_filters` | — | No standard IMAP filter API |
+| `apply_sensitive_message_label` | `trash_messages`, `mark_spam` | Same mailbox moves |
+
+Special-use folders are detected from IMAP `SPECIAL-USE` / LIST flags, then
+from provider names: iCloud (`Sent Messages`, `Drafts`, `Deleted Messages`,
+`Junk`, `Archive`), Gmail (`[Gmail]/Sent Mail`, `[Gmail]/Drafts`,
+`[Gmail]/Trash`, `[Gmail]/Spam`, `[Gmail]/All Mail`), and common names such as
+`Sent`, `Trash` and `Spam`.
 
 ## For developers
 
@@ -159,7 +217,9 @@ To see why a message landed in Junk, ask your AI to read it with delivery header
   `node --experimental-strip-types scripts/fake-smtp-server.ts 2525`, add
   `SMTP_HOST=127.0.0.1` and `SMTP_PORT=2525` to `.dev.vars`, and add `send` at the
   end of the e2e command.
-- Code: `src/imap.ts` (read-only IMAP client), `src/smtp.ts` (SMTP client with
-  STARTTLS), `src/compose.ts` (builds the email), `src/mail.ts` (search, read,
-  send, domain filter), `src/server.ts` (MCP tools), `src/index.ts` (OAuth sign-in
+- Code: `src/imap.ts` (IMAP client: read-only by default, write mode for
+  organize/draft tools), `src/smtp.ts` (SMTP client with STARTTLS),
+  `src/compose.ts` (plain text, HTML and attachments), `src/mail.ts` (search,
+  read, send, forward), `src/drafts.ts`, `src/organize.ts`, `src/threads.ts`,
+  `src/folders.ts`, `src/server.ts` (MCP tools), `src/index.ts` (OAuth sign-in
   and the `/mcp` endpoint).

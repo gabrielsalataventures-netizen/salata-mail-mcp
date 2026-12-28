@@ -10,7 +10,17 @@ export const LIMITS = {
   recipients: 25,
   subjectChars: 300,
   bodyChars: 100_000,
+  htmlChars: 100_000,
+  attachments: 100,
+  attachmentBytes: 25 * 1024 * 1024,
 } as const;
+
+export interface ComposeAttachment {
+  filename?: string;
+  content: Uint8Array;
+  mimeType?: string;
+  inline?: boolean;
+}
 
 export interface Address {
   name?: string;
@@ -111,12 +121,16 @@ export interface ComposeInput {
   bcc?: Address[];
   subject: string;
   body: string;
+  htmlBody?: string;
+  attachments?: ComposeAttachment[];
   inReplyTo?: string;
   references?: string[];
   date?: Date;
   messageId?: string;
   /** Put a Bcc header in the message. Only for the copy saved in Sent, never for the copy that goes out. */
   bccHeader?: boolean;
+  /** Drafts may omit recipients and subject. */
+  draft?: boolean;
 }
 
 function messageIdToken(id: string, field: string): string {
@@ -140,28 +154,134 @@ export function newMessageId(domain: string): string {
   return `<${crypto.randomUUID()}@${domain}>`;
 }
 
+const MIME_TYPE = /^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*\/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*$/;
+
+function safeFilename(name: string | undefined, fallback: string): string {
+  const raw = (name ?? fallback).trim() || fallback;
+  noBreaks(raw, "filename");
+  const cleaned = raw.replace(/[/\\]/g, "_").slice(0, 255);
+  if (!cleaned) throw new Error("Attachment filename can't be empty");
+  return cleaned;
+}
+
+function encodeFilename(name: string): string {
+  if (/^[\x20-\x7e]*$/.test(name) && !/["\\]/.test(name)) return `"${name}"`;
+  return `"${name.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_")}"`;
+}
+
+export function base64Lines(bytes: Uint8Array): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  const b64 = btoa(bin);
+  const lines: string[] = [];
+  for (let i = 0; i < b64.length; i += 76) lines.push(b64.slice(i, i + 76));
+  return lines.join("\r\n");
+}
+
+export function decodeBase64(value: string, field = "content_base64"): Uint8Array {
+  const cleaned = value.replace(/\s+/g, "");
+  if (!cleaned) throw new Error(`${field} is empty`);
+  if (!/^[A-Za-z0-9+/_-]*={0,2}$/.test(cleaned)) throw new Error(`${field} isn't valid base64`);
+  const std = cleaned.replace(/-/g, "+").replace(/_/g, "/");
+  try {
+    const bin = atob(std + "===".slice((std.length + 3) % 4));
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  } catch {
+    throw new Error(`${field} isn't valid base64`);
+  }
+}
+
+function textPart(body: string): string {
+  return (
+    "Content-Type: text/plain; charset=utf-8\r\n" +
+    "Content-Transfer-Encoding: quoted-printable\r\n\r\n" +
+    quotedPrintable(body)
+  );
+}
+
+function htmlPart(html: string): string {
+  return (
+    "Content-Type: text/html; charset=utf-8\r\n" +
+    "Content-Transfer-Encoding: quoted-printable\r\n\r\n" +
+    quotedPrintable(html)
+  );
+}
+
+function attachmentPart(a: ComposeAttachment, index: number): string {
+  const filename = safeFilename(a.filename, `attachment-${index + 1}`);
+  const mime = (a.mimeType ?? "application/octet-stream").trim() || "application/octet-stream";
+  noBreaks(mime, "content_type");
+  if (!MIME_TYPE.test(mime)) throw new Error(`"${mime.slice(0, 80)}" isn't a valid content type`);
+  const disp = a.inline ? "inline" : "attachment";
+  const cid = a.inline ? `\r\nContent-ID: <${filename.replace(/[^A-Za-z0-9._-]/g, "_")}>` : "";
+  return (
+    `Content-Type: ${mime}; name=${encodeFilename(filename)}\r\n` +
+    "Content-Transfer-Encoding: base64\r\n" +
+    `Content-Disposition: ${disp}; filename=${encodeFilename(filename)}${cid}\r\n\r\n` +
+    base64Lines(a.content)
+  );
+}
+
+function wrapMultipart(subtype: string, parts: string[]): { header: string; body: string } {
+  const boundary = `=_sv_${crypto.randomUUID().replace(/-/g, "")}`;
+  const body =
+    parts.map((p) => `--${boundary}\r\n${p}`).join("\r\n") + `\r\n--${boundary}--\r\n`;
+  return { header: `multipart/${subtype}; boundary="${boundary}"`, body };
+}
+
+function buildBody(m: ComposeInput): { contentType: string; encoding?: string; body: string } {
+  const attachments = m.attachments ?? [];
+  if (attachments.length > LIMITS.attachments) throw new Error(`At most ${LIMITS.attachments} attachments`);
+  let total = 0;
+  for (const a of attachments) {
+    total += a.content.byteLength;
+    if (total > LIMITS.attachmentBytes) throw new Error("Attachments are larger than 25 MB together");
+  }
+  const html = m.htmlBody;
+  const text = m.body ?? "";
+  let core: { contentType: string; encoding?: string; body: string };
+  if (html) {
+    const alt = wrapMultipart("alternative", [textPart(text), htmlPart(html)]);
+    core = { contentType: alt.header, body: alt.body };
+  } else {
+    core = { contentType: "text/plain; charset=utf-8", encoding: "quoted-printable", body: quotedPrintable(text) };
+  }
+  if (!attachments.length) return core;
+  const mixedParts = [
+    core.encoding
+      ? `Content-Type: ${core.contentType}\r\nContent-Transfer-Encoding: ${core.encoding}\r\n\r\n${core.body}`
+      : `Content-Type: ${core.contentType}\r\n\r\n${core.body}`,
+    ...attachments.map((a, i) => attachmentPart(a, i)),
+  ];
+  const mixed = wrapMultipart("mixed", mixedParts);
+  return { contentType: mixed.header, body: mixed.body };
+}
+
 /** Returns the full message text (headers + body), CRLF line ends, without SMTP dot-stuffing. */
 export function composeMessage(m: ComposeInput): { raw: string; messageId: string } {
   const to = m.to ?? [];
   const cc = m.cc ?? [];
   const bcc = m.bcc ?? [];
-  if (!to.length) throw new Error("Add at least one address in to");
+  if (!m.draft && !to.length) throw new Error("Add at least one address in to");
   if (to.length + cc.length + bcc.length > LIMITS.recipients) {
     throw new Error(`At most ${LIMITS.recipients} recipients in one message`);
   }
   noBreaks(m.subject, "subject");
   if (m.subject.length > LIMITS.subjectChars) throw new Error(`The subject is longer than ${LIMITS.subjectChars} characters`);
   if (m.body.length > LIMITS.bodyChars) throw new Error(`The body is longer than ${LIMITS.bodyChars} characters`);
+  if (m.htmlBody && m.htmlBody.length > LIMITS.htmlChars) {
+    throw new Error(`The HTML body is longer than ${LIMITS.htmlChars} characters`);
+  }
   if (m.from.name) noBreaks(m.from.name, "from name");
 
   const domain = m.from.address.split("@")[1];
   const messageId = m.messageId ? messageIdToken(m.messageId, "message id") : newMessageId(domain);
-  const headers: string[] = [
-    `From: ${formatAddress(m.from)}`,
-    `To: ${to.map(formatAddress).join(",\r\n ")}`,
-  ];
+  const headers: string[] = [`From: ${formatAddress(m.from)}`];
+  if (to.length) headers.push(`To: ${to.map(formatAddress).join(",\r\n ")}`);
   if (cc.length) headers.push(`Cc: ${cc.map(formatAddress).join(",\r\n ")}`);
-  if (m.bccHeader && bcc.length) headers.push(`Bcc: ${bcc.map(formatAddress).join(",\r\n ")}`);
+  if ((m.bccHeader || m.draft) && bcc.length) headers.push(`Bcc: ${bcc.map(formatAddress).join(",\r\n ")}`);
   headers.push(
     `Subject: ${encodeHeaderText(m.subject)}`,
     `Date: ${rfc2822Date(m.date ?? new Date())}`,
@@ -174,12 +294,10 @@ export function composeMessage(m: ComposeInput): { raw: string; messageId: strin
     if (!refs.includes(irt)) refs.push(irt);
     headers.push(`References: ${refs.slice(-20).join("\r\n ")}`);
   }
-  headers.push(
-    "MIME-Version: 1.0",
-    "Content-Type: text/plain; charset=utf-8",
-    "Content-Transfer-Encoding: quoted-printable",
-  );
-  return { raw: headers.join("\r\n") + "\r\n\r\n" + quotedPrintable(m.body) + "\r\n", messageId };
+  const built = buildBody(m);
+  headers.push("MIME-Version: 1.0", `Content-Type: ${built.contentType}`);
+  if (built.encoding) headers.push(`Content-Transfer-Encoding: ${built.encoding}`);
+  return { raw: headers.join("\r\n") + "\r\n\r\n" + built.body + (built.body.endsWith("\r\n") ? "" : "\r\n"), messageId };
 }
 
 /** Split a References header value into message ids. */
