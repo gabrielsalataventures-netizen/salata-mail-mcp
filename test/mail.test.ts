@@ -56,7 +56,7 @@ describe("read_message", () => {
   it("reads a multipart message with attachment names", async () => {
     const m = await readMessage(cfg, 101);
     expect(m.body).toContain("¿me mandas la cotización");
-    expect(m.attachments).toEqual([{ index: 0, name: "menu.pdf", type: "application/pdf", size_kb: 1 }]);
+    expect(m.attachments).toEqual([{ index: 0, id: "0", name: "menu.pdf", type: "application/pdf", size_kb: 1 }]);
   });
 
   it("turns HTML-only mail into text and drops scripts", async () => {
