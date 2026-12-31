@@ -5,6 +5,7 @@
  */
 import net from "node:net";
 import { decodeMailboxName, encodeMailboxName } from "../src/imap";
+import { extractMimeSection, mimeToBodyStructure } from "../src/mime";
 
 export interface FakeMessage {
   uid: number;
@@ -34,10 +35,14 @@ function defaultFlags(name: string): string[] {
 }
 
 function bodyStructure(raw: string): string {
-  if (/content-disposition:\s*attachment/i.test(raw) || /filename=/i.test(raw)) {
-    return `(("TEXT" "PLAIN" NIL NIL NIL "7BIT" 12 1)("APPLICATION" "PDF" ("NAME" "file.pdf") NIL NIL "BASE64" 20 NIL ("ATTACHMENT" ("FILENAME" "file.pdf")) NIL) "MIXED")`;
+  try {
+    return mimeToBodyStructure(raw);
+  } catch {
+    if (/content-disposition:\s*attachment/i.test(raw) || /filename=/i.test(raw)) {
+      return `(("TEXT" "PLAIN" NIL NIL NIL "7BIT" 12 1)("APPLICATION" "PDF" ("NAME" "file.pdf") NIL NIL "BASE64" 20 NIL ("ATTACHMENT" ("FILENAME" "file.pdf")) NIL) "MIXED")`;
+    }
+    return `("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 12 1)`;
   }
-  return `("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 12 1)`;
 }
 
 export function msg(uid: number, headers: Record<string, string>, body: string, flags: string[] = []): FakeMessage {
@@ -228,6 +233,7 @@ export function startFakeImap(box: FakeMailbox, port = 0): Promise<{ port: numbe
             }
             let body = "";
             const hf = /HEADER\.FIELDS \(([^)]*)\)/i.exec(items);
+            const section = /BODY(?:\.PEEK)?\[([^\]]*)\]/i.exec(items)?.[1] ?? "";
             if (hf) {
               const names = hf[1].split(/\s+/);
               const head = m.raw.split("\r\n\r\n")[0];
@@ -235,12 +241,16 @@ export function startFakeImap(box: FakeMailbox, port = 0): Promise<{ port: numbe
                 .split("\r\n")
                 .filter((l) => names.some((n) => l.toUpperCase().startsWith(n + ":")))
                 .join("\r\n") + "\r\n";
+            } else if (section) {
+              body = extractMimeSection(m.raw, section) ?? "";
+              const part = /<0\.(\d+)>/.exec(items);
+              if (part) body = body.slice(0, Number(part[1]));
             } else {
               const part = /<0\.(\d+)>/.exec(items);
               body = part ? m.raw.slice(0, Number(part[1])) : m.raw;
             }
             const size = Buffer.byteLength(body);
-            const label = hf ? `BODY[HEADER.FIELDS (${hf[1]})]` : "BODY[]<0>";
+            const label = hf ? `BODY[HEADER.FIELDS (${hf[1]})]` : section ? `BODY[${section}]<0>` : "BODY[]<0>";
             sock.write(
               `* ${idx + 1} FETCH (UID ${m.uid} FLAGS (${m.flags.join(" ")}) INTERNALDATE "${m.date}" RFC822.SIZE ${Buffer.byteLength(m.raw)} ${label} {${size}}\r\n`,
             );

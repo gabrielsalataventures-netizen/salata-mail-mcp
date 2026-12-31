@@ -1,7 +1,9 @@
 import PostalMime from "postal-mime";
 import { Address, ComposeAttachment, composeMessage, decodeBase64, parseAddress, splitMessageIds } from "./compose";
+import { decodePartBytes, extractAttachmentContent } from "./extract";
 import { annotateFolders, findRoleFolder, structureHasAttachment, validateFolderName, validateUid } from "./folders";
 import { Arg, Connector, FetchedMessage, ImapClient, imapDate } from "./imap";
+import { attachmentParts, parseBodyStructure } from "./mime";
 import { SmtpClient, SmtpStream, smtpUsernames } from "./smtp";
 
 export interface SendConfig {
@@ -325,6 +327,7 @@ function attachmentList(email: Awaited<ReturnType<typeof PostalMime.parse>>) {
     .filter((a) => a.disposition !== "inline" || a.filename)
     .map((a, index) => ({
       index,
+      id: String(index),
       name: a.filename ?? "(unnamed)",
       type: a.mimeType,
       size_kb: Math.max(1, Math.round(byteSize(a.content as unknown) / 1024)),
@@ -450,57 +453,131 @@ function attachmentBytes(content: unknown): Uint8Array {
   return new Uint8Array();
 }
 
-function looksLikeText(mime: string, filename: string): boolean {
-  return (
-    /^text\//i.test(mime) ||
-    /json|xml|javascript|csv/i.test(mime) ||
-    /\.(txt|csv|json|xml|md|html?|ics)$/i.test(filename)
-  );
+function pickAttachment<T extends { name?: string; filename?: string | null }>(
+  atts: T[],
+  which: { index?: number; filename?: string; attachment_id?: string },
+  nameOf: (a: T) => string,
+): { found: T; index: number } {
+  const id = which.attachment_id?.trim();
+  let index = which.index;
+  if (index === undefined && id && /^\d+$/.test(id)) index = Number(id);
+  if (index !== undefined) {
+    const found = atts[index];
+    if (!found) throw new Error("No attachment matched that index or filename");
+    return { found, index };
+  }
+  const filename = which.filename || (id && !/^\d+$/.test(id) ? id : undefined);
+  if (!filename) throw new Error("Pass attachment index, attachment_id, or filename");
+  const matches = atts
+    .map((a, i) => ({ a, i }))
+    .filter(({ a }) => nameOf(a) === filename);
+  if (matches.length > 1) throw new Error(`More than one attachment is named "${filename}". Pass index instead.`);
+  if (!matches.length) throw new Error("No attachment matched that index or filename");
+  return { found: matches[0].a, index: matches[0].i };
+}
+
+async function attachmentPayload(
+  uid: number,
+  folder: string,
+  index: number,
+  name: string,
+  type: string,
+  bytes: Uint8Array,
+  charset?: string,
+) {
+  if (bytes.byteLength > MAX_ATTACHMENT_BYTES) {
+    throw new Error(`Attachment is larger than ${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MB`);
+  }
+  const extracted = await extractAttachmentContent(bytes, type, name, charset);
+  return {
+    uid,
+    folder,
+    index,
+    id: String(index),
+    name,
+    type,
+    size: bytes.byteLength,
+    content_base64: bytesToB64(bytes),
+    ...extracted,
+  };
+}
+
+async function readAttachmentFromPart(
+  cfg: MailConfig,
+  c: ImapClient,
+  uid: number,
+  folder: string,
+  which: { index?: number; filename?: string; attachment_id?: string },
+) {
+  const headers = await c.fetchHeaders([uid]);
+  const headerMsg = headers.find((f) => f.uid === uid);
+  if (!headerMsg?.body) throw new Error(`No message with id ${uid} in ${folder}`);
+  const headerEmail = await parseHeaderEmail(headerMsg.body);
+  if (!inDomain(addressesOf(headerEmail), cfg.domain)) {
+    throw new Error(`Message ${uid} isn't to or from ${cfg.domain}, so this connector won't show it`);
+  }
+  const structs = await c.fetchStructures([uid]);
+  const structure = structs.find((s) => s.uid === uid)?.structure;
+  if (!structure) throw new Error("BODYSTRUCTURE missing");
+  const parts = attachmentParts(parseBodyStructure(structure));
+  const picked = pickAttachment(parts, which, (a) => a.name);
+  const encodedCap = Math.min(MAX_ATTACH_RAW_BYTES, Math.ceil(MAX_ATTACHMENT_BYTES * 1.4) + 4096);
+  if (picked.found.size > encodedCap) {
+    throw new Error(`Attachment is larger than ${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MB`);
+  }
+  const fetched = await c.fetchBodyPart(uid, picked.found.part, encodedCap);
+  if (!fetched?.body) throw new Error("Couldn't fetch that attachment part");
+  if (fetched.body.byteLength >= encodedCap && picked.found.size > encodedCap) {
+    throw new Error(`Attachment is larger than ${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MB`);
+  }
+  const bytes = decodePartBytes(fetched.body, picked.found.encoding);
+  return attachmentPayload(uid, folder, picked.index, picked.found.name, picked.found.type, bytes);
+}
+
+async function readAttachmentFromRaw(
+  cfg: MailConfig,
+  c: ImapClient,
+  uid: number,
+  folder: string,
+  which: { index?: number; filename?: string; attachment_id?: string },
+) {
+  const m = await c.fetchRaw(uid, MAX_ATTACH_RAW_BYTES);
+  if (!m || !m.body) throw new Error(`No message with id ${uid} in ${folder}`);
+  const email = await PostalMime.parse(m.body);
+  const addrs = [...addrList(email.from as Addr), ...addrList(email.to as Addr[]), ...addrList(email.cc as Addr[])];
+  if (!inDomain(addrs, cfg.domain)) {
+    throw new Error(`Message ${uid} isn't to or from ${cfg.domain}, so this connector won't show it`);
+  }
+  const atts = (email.attachments ?? []).filter((a) => a.disposition !== "inline" || a.filename);
+  const picked = pickAttachment(atts, which, (a) => a.filename ?? "(unnamed)");
+  const bytes = attachmentBytes(picked.found.content as unknown);
+  const name = picked.found.filename ?? "(unnamed)";
+  const type = picked.found.mimeType || "application/octet-stream";
+  return attachmentPayload(uid, folder, picked.index, name, type, bytes);
 }
 
 export async function readAttachment(
   cfg: MailConfig,
   uid: number,
   folder: string,
-  which: { index?: number; filename?: string },
+  which: { index?: number; filename?: string; attachment_id?: string },
 ) {
   validateUid(uid);
   folder = validateFolderName(folder);
-  if (which.index === undefined && !which.filename) throw new Error("Pass attachment index or filename");
+  if (which.index === undefined && !which.filename && !which.attachment_id) {
+    throw new Error("Pass attachment index, attachment_id, or filename");
+  }
   return withMailbox(cfg, async (c) => {
     await c.examine(folder);
-    const m = await c.fetchRaw(uid, MAX_ATTACH_RAW_BYTES);
-    if (!m || !m.body) throw new Error(`No message with id ${uid} in ${folder}`);
-    const email = await PostalMime.parse(m.body);
-    const addrs = [...addrList(email.from as Addr), ...addrList(email.to as Addr[]), ...addrList(email.cc as Addr[])];
-    if (!inDomain(addrs, cfg.domain)) {
-      throw new Error(`Message ${uid} isn't to or from ${cfg.domain}, so this connector won't show it`);
+    try {
+      return await readAttachmentFromPart(cfg, c, uid, folder, which);
+    } catch (e) {
+      const message = e instanceof Error ? e.message : "";
+      if (/isn't to or from|No message with id|No attachment matched|More than one attachment|larger than|Pass attachment/.test(message)) {
+        throw e;
+      }
+      return readAttachmentFromRaw(cfg, c, uid, folder, which);
     }
-    const atts = (email.attachments ?? []).filter((a) => a.disposition !== "inline" || a.filename);
-    let found = which.index !== undefined ? atts[which.index] : undefined;
-    if (!found && which.filename) {
-      const matches = atts.filter((a) => (a.filename ?? "") === which.filename);
-      if (matches.length > 1) throw new Error(`More than one attachment is named "${which.filename}". Pass index instead.`);
-      found = matches[0];
-    }
-    if (!found) throw new Error("No attachment matched that index or filename");
-    const bytes = attachmentBytes(found.content as unknown);
-    if (bytes.byteLength > MAX_ATTACHMENT_BYTES) {
-      throw new Error(`Attachment is larger than ${MAX_ATTACHMENT_BYTES / (1024 * 1024)} MB`);
-    }
-    const name = found.filename ?? "(unnamed)";
-    const type = found.mimeType || "application/octet-stream";
-    const text = looksLikeText(type, name) ? new TextDecoder("utf-8", { fatal: false }).decode(bytes) : undefined;
-    return {
-      uid,
-      folder,
-      index: which.index ?? atts.indexOf(found),
-      name,
-      type,
-      size: bytes.byteLength,
-      content_base64: bytesToB64(bytes),
-      ...(text !== undefined ? { text } : {}),
-    };
   });
 }
 

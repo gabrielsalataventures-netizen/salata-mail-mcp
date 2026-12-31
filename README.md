@@ -17,8 +17,17 @@ encrypted).
 
 - **Can:** list folders (with special-use roles and counts), search mail (by
   words, sender, recipient, cc, bcc, subject, dates, unread/read, starred,
-  attachments, Message-ID), read one message or up to 20 at once, fetch
-  attachment bytes, and rebuild threads from Message-ID headers.
+  attachments, Message-ID), read one message or up to 20 at once, open an
+  attachment, and rebuild threads from Message-ID headers.
+- **Can open attachments:** `read_message` lists each file with an `index` and
+  `id`. `read_attachment` takes that uid, folder and index, id or filename and
+  returns the file. PDFs come back as extracted text for every page, with
+  `--- Page N ---` markers, so terms, dates, amounts, addresses and signature
+  blocks can be read. If a PDF has no text layer, the tool says so and still
+  returns base64. Text, CSV, HTML and DOCX return text. Other types return
+  metadata plus base64. Files larger than 5 MB are refused. The connector
+  fetches only that MIME part when the server provides BODYSTRUCTURE, and it
+  never marks the message as read.
 - **Can send:** plain-text or HTML mail, attachments, threaded replies and
   forwards from gabriel@salataventures.com (`send_mail`, `forward_message`,
   `send_draft`). Sending happens the moment the tool is called and can't be
@@ -41,10 +50,13 @@ encrypted).
 - **Reading stays read-only:** search and read tools still open folders with
   EXAMINE and fetch with BODY.PEEK, so looking at mail never marks it as read.
   Mutating tools use a separate write-capable IMAP client.
-- **Gmail-only gaps:** server-side filter rules (`list_filters`), label hex
-  colors and visibility, and Gmail's full query grammar have no standard IMAP
-  equivalent. Search uses structured IMAP filters instead. User labels map to
-  folders or IMAP keywords, plus Gmail `X-GM-LABELS` when the server offers it.
+- **Can't:** OCR a scanned PDF or turn PDF pages into images (the Worker has no
+  canvas). Old `.doc`, `.xls` and `.ppt` files come back as base64, not text.
+  Password-protected PDFs return base64 with a parse note. Gmail-only gaps:
+  server-side filter rules (`list_filters`), label hex colors and visibility,
+  and Gmail's full query grammar have no standard IMAP equivalent. Search uses
+  structured IMAP filters instead. User labels map to folders or IMAP keywords,
+  plus Gmail `X-GM-LABELS` when the server offers it.
 - **Only business mail:** it returns mail sent to, copied to, or sent from a
   salataventures.com address. Your personal iCloud mail in the same mailbox is
   filtered out, and asking for a personal message by its id is refused. The same
@@ -84,6 +96,13 @@ Unzip the new version anywhere, open Terminal in that folder and run
 `bash scripts/update.sh`. It installs packages, finds the sign-in storage your
 connector already uses, and puts the new version online at the same address. Your
 secrets stay as they are, and Claude and Grok stay connected.
+
+A GitHub Action can also deploy `main` after each merge, so the live connector
+picks up the change without a Mac. That Action needs a repository secret named
+`CLOUDFLARE_API_TOKEN` (Workers Scripts Edit, Workers KV Storage Edit, and
+Account Settings Read). Until that secret exists, run `bash scripts/update.sh`
+once after merging. The connector address and existing Cloudflare secrets stay
+the same either way.
 
 Sending signs in to iCloud with your iCloud address (your `ICLOUD_USERNAME` with
 @icloud.com added) and the same app-specific password. If sending says iCloud
@@ -178,7 +197,7 @@ connector tools this approximates.
 | `read_email` | `read_message` | Same uid + folder model; optional `max_chars` |
 | `read_emails` | `read_messages` | Up to 20 unique uids |
 | `get_thread` / `get_threads` | `get_thread` / `get_threads` | Built from Message-ID / In-Reply-To / References |
-| attachment download | `read_attachment` | Base64, plus text for text files; 5 MB cap |
+| attachment download | `read_attachment` | PDF/DOCX/text extraction, plus base64; 5 MB cap |
 | `create_draft` | `create_draft` | Stored in Drafts; id is the IMAP uid |
 | `list_drafts` | `list_drafts` | Newest first, `page_token` pagination |
 | `get_draft` | `get_draft` | |
@@ -224,6 +243,7 @@ from provider names: iCloud (`Sent Messages`, `Drafts`, `Deleted Messages`,
 - Code: `src/imap.ts` (IMAP client: read-only by default, write mode for
   organize/draft tools), `src/smtp.ts` (SMTP client with STARTTLS),
   `src/compose.ts` (plain text, HTML and attachments), `src/mail.ts` (search,
-  read, send, forward), `src/drafts.ts`, `src/organize.ts`, `src/threads.ts`,
-  `src/folders.ts`, `src/server.ts` (MCP tools), `src/index.ts` (OAuth sign-in
-  and the `/mcp` endpoint).
+  read, send, forward), `src/mime.ts` (BODYSTRUCTURE and transfer decoding),
+  `src/extract.ts` (PDF, DOCX and text extraction), `src/drafts.ts`,
+  `src/organize.ts`, `src/threads.ts`, `src/folders.ts`, `src/server.ts` (MCP
+  tools), `src/index.ts` (OAuth sign-in and the `/mcp` endpoint).

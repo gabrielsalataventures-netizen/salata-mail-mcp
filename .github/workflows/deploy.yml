@@ -1,0 +1,59 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - name: Require Cloudflare API token
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "Missing GitHub Actions secret CLOUDFLARE_API_TOKEN."
+            echo "In GitHub: Settings → Secrets and variables → Actions → New repository secret."
+            echo "Name: CLOUDFLARE_API_TOKEN"
+            echo "Value: a Cloudflare API token with Account.Workers Scripts Edit, Account.Workers KV Storage Edit, and Account.Account Settings Read."
+            echo "The live connector address and existing Worker secrets stay unchanged."
+            exit 1
+          fi
+      - name: Fill the existing OAUTH_KV namespace id
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: b3a0827f73ec9e8b035c113989dd23ee
+        run: |
+          if grep -q REPLACE_WITH_KV_NAMESPACE_ID wrangler.jsonc; then
+            id="$(npx wrangler kv namespace list | node -e '
+              let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => {
+                const start = s.search(/\[\s*(\{|\])/);
+                let list = [];
+                try { list = JSON.parse(s.slice(start)); } catch {}
+                const hits = list.filter((n) => n.title === "OAUTH_KV" || /-OAUTH_KV$/.test(n.title));
+                const exact = hits.filter((n) => n.title === "OAUTH_KV" || n.title === "salata-mail-mcp-OAUTH_KV");
+                const pick = exact.length === 1 ? exact[0] : hits.length === 1 ? hits[0] : null;
+                if (pick) process.stdout.write(pick.id);
+              });')"
+            if [ -z "$id" ]; then
+              id="5f48a9575d08453c81b97b8e87e4855d"
+            fi
+            sed -i "s/REPLACE_WITH_KV_NAMESPACE_ID/$id/" wrangler.jsonc
+            echo "Using storage $id"
+          fi
+      - uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: b3a0827f73ec9e8b035c113989dd23ee
+          command: deploy

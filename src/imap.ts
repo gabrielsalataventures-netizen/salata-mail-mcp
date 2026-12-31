@@ -592,6 +592,20 @@ export class ImapClient {
     return out;
   }
 
+  /**
+   * Fetch one MIME part by IMAP section number (for example "2" or "1.2").
+   * Uses BODY.PEEK so the message is not marked read. Caps the encoded bytes.
+   */
+  async fetchBodyPart(uid: number, section: string, maxBytes: number): Promise<FetchedMessage | null> {
+    if (!/^[0-9]+(?:\.[0-9]+)*$/.test(section)) throw new ImapError("Invalid MIME part number");
+    const cap = Math.max(1, Math.min(maxBytes, 25 * 1024 * 1024));
+    const res = await this.command("UID FETCH", [
+      String(uid),
+      `(UID FLAGS RFC822.SIZE BODY.PEEK[${section}]<0.${cap}>)`,
+    ]);
+    return res.map(parseFetch).find((m) => m?.uid === uid) ?? null;
+  }
+
   /** Fetch flags for UIDs. Does not mark as read. */
   async fetchFlags(uids: number[]): Promise<{ uid: number; flags: string[] }[]> {
     const out: { uid: number; flags: string[] }[] = [];
